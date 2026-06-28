@@ -107,7 +107,7 @@ For Jsonnet modules, Kalip also checks each loaded `.jsonnet` or `.libsonnet` fi
 1. `<filename>.secrets.sops.json`, such as `app.jsonnet.secrets.sops.json` or `shared.libsonnet.secrets.sops.json`
 2. `<stem>.secrets.sops.json`, such as `app.secrets.sops.json` or `shared.secrets.sops.json`
 
-Those module secrets are decrypted by Kalip and exposed inside that module as `kalip.secrets`. When a sibling secrets file exists and the module output is an object, Kalip recursively merges the secrets into the module output while preserving Jsonnet object fields and methods. Modules without a sibling secrets file are not auto-merged, which keeps existing object libraries unchanged. Non-object module outputs, such as functions, are returned unchanged. Symlinked secrets are ignored, and candidates are resolved inside the module's directory before decryption.
+Those module secrets are decrypted by Kalip and exposed inside that module as `kalip.secrets`. When a sibling secrets file exists and the module output is an object, Kalip recursively merges the secrets into the module output while preserving Jsonnet object fields and methods. Objects inside arrays are merged positionally, so the first object in the public array is merged with the first object in the secrets array, the second with the second, and so on. Modules without a sibling secrets file are not auto-merged, which keeps existing object libraries unchanged. Non-object module outputs, such as functions, are returned unchanged. Symlinked secrets are ignored, and candidates are resolved inside the module's directory before decryption.
 
 ## Jsonnet usage
 

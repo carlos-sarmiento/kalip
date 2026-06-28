@@ -173,21 +173,32 @@ func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, erro
 		applySecrets = "true"
 	}
 
-	wrapped := fmt.Sprintf(`local kalip = {
+	wrapped := fmt.Sprintf(`local mergeSecrets(base, patch) =
+  if std.type(base) == "object" && std.type(patch) == "object" then
+    base + {
+      [key]:
+        if std.objectHasAll(base, key)
+        then mergeSecrets(base[key], patch[key])
+        else patch[key]
+      for key in std.objectFields(patch)
+    }
+  else if std.type(base) == "array" && std.type(patch) == "array" then
+    local maxLength = if std.length(base) > std.length(patch) then std.length(base) else std.length(patch);
+    [
+      if index < std.length(patch) then
+        if index < std.length(base)
+        then mergeSecrets(base[index], patch[index])
+        else patch[index]
+      else base[index]
+      for index in std.range(0, maxLength - 1)
+    ]
+  else patch;
+local kalip = {
   secrets: %s,
-  mergeSecrets(base, patch)::
-    if std.type(base) == "object" && std.type(patch) == "object" then
-      base + {
-        [key]:
-          if std.objectHasAll(base, key) && std.type(base[key]) == "object" && std.type(patch[key]) == "object"
-          then self.mergeSecrets(base[key], patch[key])
-          else patch[key]
-        for key in std.objectFields(patch)
-      }
-    else patch,
+  mergeSecrets(base, patch):: mergeSecrets(base, patch),
   withSecrets(output)::
     if %s && std.type(output) == "object" && std.type(self.secrets) == "object"
-    then self.mergeSecrets(output, self.secrets)
+    then mergeSecrets(output, self.secrets)
     else output,
 };
 kalip.withSecrets(

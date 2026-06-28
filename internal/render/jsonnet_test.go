@@ -150,6 +150,90 @@ func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererMergesArrayObjectsPositionally(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
+  services: [
+    { name: "api", port: 8080 },
+    { name: "worker", port: 9090 },
+  ],
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "app.jsonnet"): map[string]any{
+				"services": []any{
+					map[string]any{"password": "api-secret"},
+					map[string]any{"password": "worker-secret"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{
+		`"name": "api"`,
+		`"port": 8080`,
+		`"password": "api-secret"`,
+		`"name": "worker"`,
+		`"port": 9090`,
+		`"password": "worker-secret"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body does not contain %s: %s", want, body)
+		}
+	}
+}
+
+func TestJsonnetRendererPreservesArrayTailAndAppendsSecretTail(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
+  services: [
+    { name: "api" },
+    { name: "worker" },
+  ],
+  extras: [
+    { name: "existing" },
+  ],
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "app.jsonnet"): map[string]any{
+				"services": []any{
+					map[string]any{"password": "api-secret"},
+				},
+				"extras": []any{
+					map[string]any{"password": "existing-secret"},
+					map[string]any{"name": "secret-only"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{
+		`"name": "worker"`,
+		`"password": "api-secret"`,
+		`"password": "existing-secret"`,
+		`"name": "secret-only"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body does not contain %s: %s", want, body)
+		}
+	}
+}
+
 func TestJsonnetRendererImportsFromRepoRoot(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "nested"), 0o700); err != nil {
