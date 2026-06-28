@@ -193,6 +193,7 @@ Encrypt it into the sibling file Kalip will discover:
 
 ```sh
 sops --encrypt \
+  --filename-override env/prod/database.libsonnet.secrets.sops.json \
   --input-type json \
   --output-type json \
   --output env/prod/database.libsonnet.secrets.sops.json \
