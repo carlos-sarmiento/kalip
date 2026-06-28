@@ -2,6 +2,7 @@ package render
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,6 +118,66 @@ func TestJsonnetRendererPreservesHiddenFieldsWithoutModuleSecrets(t *testing.T) 
 	}
 	if !strings.Contains(string(resp.Body), `"value": 3`) {
 		t.Fatalf("body does not contain hidden helper result: %s", resp.Body)
+	}
+}
+
+func TestJsonnetRendererPreservesRawJsonnetImportStringWithoutModuleSecrets(t *testing.T) {
+	for _, name := range []string{"snippet.jsonnet", "snippet.libsonnet"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			snippet := `{ text: "raw" }
+`
+			writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{raw: importstr "`+name+`"}`)
+			writeRenderTestFile(t, filepath.Join(root, name), snippet)
+
+			resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+				RepoRoot:      root,
+				RelPath:       "app.jsonnet",
+				Vault:         map[string]any{},
+				ModuleSecrets: fakeModuleSecrets{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got struct {
+				Raw string `json:"raw"`
+			}
+			if err := json.Unmarshal(resp.Body, &got); err != nil {
+				t.Fatalf("unmarshal response: %v; body: %s", err, resp.Body)
+			}
+			if got.Raw != snippet {
+				t.Fatalf("raw import = %q, want %q", got.Raw, snippet)
+			}
+		})
+	}
+}
+
+func TestJsonnetRendererPreservesRawImportWithoutModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	snippet := `{
+  helper(x):: x + 1,
+}`
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
+  raw: importstr "snippet.jsonnet",
+}`)
+	writeRenderTestFile(t, filepath.Join(root, "snippet.jsonnet"), snippet)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot:      root,
+		RelPath:       "app.jsonnet",
+		Vault:         map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	if !strings.Contains(body, `"raw": "{\n  helper(x):: x + 1,\n}"`) {
+		t.Fatalf("body does not contain raw snippet: %s", body)
+	}
+	if strings.Contains(body, "local mergeSecrets") || strings.Contains(body, "kalip.withSecrets") {
+		t.Fatalf("raw import contains module wrapper: %s", body)
 	}
 }
 

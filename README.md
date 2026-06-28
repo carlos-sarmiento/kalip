@@ -81,7 +81,7 @@ A request to `/configs/env/prod/app.jsonnet` renders `env/prod/app.jsonnet` from
 
 ## Vault lookup
 
-Vaults and module secrets are optional. Missing files are not an error; Jsonnet receives empty objects.
+Vaults and module secrets are optional. Missing files are not an error; missing vaults are passed to Jsonnet as empty objects, and modules without sibling secrets are loaded unchanged.
 
 For a request to `/configs/env/prod/app.jsonnet`, Kalip checks `env/prod` in the `configs` repository in this order:
 
@@ -107,7 +107,7 @@ For Jsonnet modules, Kalip also checks each loaded `.jsonnet` or `.libsonnet` fi
 1. `<filename>.secrets.sops.json`, such as `app.jsonnet.secrets.sops.json` or `shared.libsonnet.secrets.sops.json`
 2. `<stem>.secrets.sops.json`, such as `app.secrets.sops.json` or `shared.secrets.sops.json`
 
-Those module secrets are decrypted by Kalip and exposed inside that module as `kalip.secrets`. When a sibling secrets file exists and the module output is an object, Kalip recursively merges the secrets into the module output while preserving Jsonnet object fields and methods. Objects inside arrays are merged positionally, so the first object in the public array is merged with the first object in the secrets array, the second with the second, and so on. Modules without a sibling secrets file are not auto-merged, which keeps existing object libraries unchanged. Non-object module outputs, such as functions, are returned unchanged. Symlinked secrets are ignored, and candidates are resolved inside the module's directory before decryption.
+Those module secrets are decrypted by Kalip and exposed inside that module as `kalip.secrets` only when a sibling secrets file exists. When a sibling secrets file exists and the module output is an object, Kalip recursively merges the secrets into the module output while preserving Jsonnet object fields and methods. Objects inside arrays are merged positionally, so the first object in the public array is merged with the first object in the secrets array, the second with the second, and so on. Modules without a sibling secrets file are loaded unchanged, including through `importstr`/`importbin`, which keeps existing object libraries and raw imports compatible. Non-object module outputs, such as functions, are returned unchanged. Symlinked secrets are ignored, and candidates are resolved inside the module's directory before decryption.
 
 ## Jsonnet usage
 

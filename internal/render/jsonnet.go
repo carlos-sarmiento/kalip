@@ -161,16 +161,15 @@ func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, erro
 	if err != nil {
 		return nil, fmt.Errorf("load module secrets %s: %w", path, err)
 	}
+	if secretsPath == "" {
+		return body, nil
+	}
 	if secrets == nil {
 		secrets = map[string]any{}
 	}
 	secretsJSON, err := json.Marshal(secrets)
 	if err != nil {
 		return nil, fmt.Errorf("marshal module secrets %s: %w", path, err)
-	}
-	applySecrets := "false"
-	if secretsPath != "" {
-		applySecrets = "true"
 	}
 
 	wrapped := fmt.Sprintf(`local mergeSecrets(base, patch) =
@@ -197,14 +196,14 @@ local kalip = {
   secrets: %s,
   mergeSecrets(base, patch):: mergeSecrets(base, patch),
   withSecrets(output)::
-    if %s && std.type(output) == "object" && std.type(self.secrets) == "object"
+    if std.type(output) == "object" && std.type(self.secrets) == "object"
     then mergeSecrets(output, self.secrets)
     else output,
 };
 kalip.withSecrets(
 %s
 )
-`, secretsJSON, applySecrets, body)
+`, secretsJSON, body)
 	return []byte(wrapped), nil
 }
 
