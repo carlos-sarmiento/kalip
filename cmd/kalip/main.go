@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -19,19 +20,27 @@ import (
 )
 
 func main() {
+	configPath := flag.String("config", config.DefaultPath, "path to config.yaml")
+	flag.Parse()
+
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	cfg, err := config.Load()
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
 
-	repoStore := repo.NewGitStore(repo.Config{
-		URL:     cfg.RepoURL,
-		Ref:     cfg.RepoRef,
-		WorkDir: cfg.WorkDir,
-	}, logger)
+	stores := make(map[string]*repo.GitStore, len(cfg.Repositories))
+	for name, repoCfg := range cfg.Repositories {
+		stores[name] = repo.NewGitStore(repo.Config{
+			Name:    name,
+			URL:     repoCfg.URL,
+			Ref:     repoCfg.Ref,
+			WorkDir: cfg.WorkDir,
+		}, logger)
+	}
+	repoStore := repo.NewManager(stores)
 
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())
@@ -51,7 +60,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		logger.Info("kalip listening", "addr", cfg.Addr)
+		logger.Info("kalip listening", "addr", cfg.Addr, "config", *configPath)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "error", err)
 			stop()

@@ -2,7 +2,7 @@
 
 Kalip is a small HTTP config rendering service.
 
-It clones a configured Git repository over SSH, maps request paths to files in that repository, and dispatches the file to a renderer plugin. The initial renderer set supports:
+It maps the first URL path segment to a configured Git repository, clones that repository over SSH, maps the remaining URL path to a file in the checkout, and dispatches the file to a renderer plugin. The initial renderer set supports:
 
 - `.jsonnet` — evaluates Jsonnet and injects an optional decrypted SOPS vault as `std.extVar("vault")`.
 - `.json` — returns the JSON file from the repository as-is.
@@ -12,10 +12,11 @@ HTTPS termination is intentionally out of scope. Kalip only speaks HTTP and is e
 ## Request flow
 
 ```text
-GET /path/in/repo/file.jsonnet
+GET /<repo-name>/path/in/repo/file.jsonnet
   -> require Authorization: Bearer <KALIP_TOKEN>
-  -> clone/update KALIP_REPO_URL
-  -> resolve path inside the checkout
+  -> map <repo-name> through config.yaml
+  -> clone/update that Git repository
+  -> resolve the remaining path inside the checkout
   -> select renderer by extension
   -> load optional adjacent SOPS vault when the renderer needs one
   -> render/read file
@@ -24,27 +25,65 @@ GET /path/in/repo/file.jsonnet
 
 ## Configuration
 
-Kalip is configured with environment variables:
+Kalip is configured with a YAML file. The default path is `/etc/kalip/config.yaml`; override it with `-config /path/to/config.yaml`.
 
-- `KALIP_REPO_URL` — required. Git SSH URL to clone, for example `ssh://git@example.com/org/configs.git`.
+The bearer token is the only environment-variable exception:
+
 - `KALIP_TOKEN` — required. Bearer token required for file requests.
-- `KALIP_ADDR` — optional, default `:8080`.
-- `KALIP_REPO_REF` — optional branch, tag, or commit-ish to fetch and check out. If omitted, Kalip pulls the repository's default checked-out branch with `git pull --ff-only`.
-- `KALIP_WORKDIR` — optional, default `/tmp/kalip`.
-- `KALIP_VAULT_NAMES` — optional comma-separated adjacent vault filenames. Defaults to `vault.sops.json,vault.sops.yaml,vault.sops.yml,secrets.sops.json,secrets.sops.yaml,secrets.sops.yml`.
+
+Example `config.yaml`:
+
+```yaml
+addr: ":8080"
+workDir: /var/lib/kalip
+vaultNames:
+  - vault.sops.json
+  - vault.sops.yaml
+  - vault.sops.yml
+  - secrets.sops.json
+  - secrets.sops.yaml
+  - secrets.sops.yml
+repositories:
+  configs:
+    url: ssh://git@example.com/org/configs.git
+    ref: main
+  apps:
+    url: ssh://git@example.com/org/apps.git
+```
+
+Fields:
+
+- `addr` — optional, default `:8080`.
+- `workDir` — optional, default `/tmp/kalip`. Repositories are checked out under `<workDir>/repos/<repo-name>`.
+- `vaultNames` — optional adjacent vault filenames. Defaults to the names shown above.
+- `repositories` — required map from URL path segment to Git repository config.
+  - `url` — required Git SSH URL.
+  - `ref` — optional branch, tag, or commit-ish to fetch and check out. If omitted, Kalip pulls the repository's default checked-out branch with `git pull --ff-only`.
 
 The runtime environment must also provide:
 
 - `git`
 - `sops`
-- SSH configuration/private key able to read `KALIP_REPO_URL`
+- SSH configuration/private key able to read the configured repositories
 - whatever SOPS key material is required to decrypt the vaults
+
+## URL mapping
+
+Given this configuration:
+
+```yaml
+repositories:
+  configs:
+    url: ssh://git@example.com/org/configs.git
+```
+
+A request to `/configs/env/prod/app.jsonnet` renders `env/prod/app.jsonnet` from the `configs` repository.
 
 ## Vault lookup
 
 Vaults are optional. Missing vaults are not an error; Jsonnet receives an empty object.
 
-For a request to `env/prod/app.jsonnet`, Kalip checks the requested file's directory in this order:
+For a request to `/configs/env/prod/app.jsonnet`, Kalip checks `env/prod` in the `configs` repository in this order:
 
 1. file-specific vaults:
    - `app.sops.json`
@@ -82,7 +121,7 @@ Request:
 ```sh
 curl \
   -H "Authorization: Bearer $KALIP_TOKEN" \
-  http://localhost:8080/env/prod/app.jsonnet
+  http://localhost:8080/configs/env/prod/app.jsonnet
 ```
 
 ## Health check
@@ -93,7 +132,7 @@ curl \
 
 ```sh
 go test ./...
-go run ./cmd/kalip
+go run ./cmd/kalip -config config.example.yaml
 ```
 
 ## Plugin shape

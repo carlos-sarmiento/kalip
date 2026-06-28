@@ -11,11 +11,9 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates git openssh-client sops \
     && addgroup -S -g 65532 kalip \
     && adduser -S -D -H -u 65532 -G kalip kalip \
-    && mkdir -p /var/lib/kalip \
-    && chown -R kalip:kalip /var/lib/kalip
+    && mkdir -p /etc/kalip /var/lib/kalip \
+    && chown -R kalip:kalip /etc/kalip /var/lib/kalip
 COPY --from=build /out/kalip /usr/local/bin/kalip
 USER 65532:65532
-ENV KALIP_ADDR=:8080 \
-    KALIP_WORKDIR=/var/lib/kalip
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/kalip"]

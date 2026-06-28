@@ -1,0 +1,6 @@
+.git
+kalip
+bin
+dist
+.coverage
+.env

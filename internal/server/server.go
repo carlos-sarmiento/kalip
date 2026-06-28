@@ -60,7 +60,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	relPath, err := cleanRequestPath(r.URL)
+	repoName, relPath, err := cleanRequestPath(r.URL)
 	if err != nil {
 		status = http.StatusBadRequest
 		http.Error(w, err.Error(), status)
@@ -77,11 +77,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	repoRoot, err := s.repo.Sync(ctx)
+	repoRoot, err := s.repo.Sync(ctx, repoName)
 	if err != nil {
+		var unknown repo.ErrUnknownRepository
+		if errors.As(err, &unknown) {
+			status = http.StatusNotFound
+			http.Error(w, "unknown repository", status)
+			return
+		}
 		status = http.StatusBadGateway
 		http.Error(w, "failed to sync repo", status)
-		s.logger.Error("repo sync failed", "error", err)
+		s.logger.Error("repo sync failed", "repo", repoName, "error", err)
 		return
 	}
 
@@ -109,11 +115,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			status = http.StatusInternalServerError
 			http.Error(w, "failed to load vault", status)
-			s.logger.Error("vault load failed", "path", relPath, "error", err)
+			s.logger.Error("vault load failed", "repo", repoName, "path", relPath, "error", err)
 			return
 		}
 		if vaultPath != "" {
-			s.logger.Info("loaded vault", "request_path", relPath, "vault_path", vaultPath)
+			s.logger.Info("loaded vault", "repo", repoName, "request_path", relPath, "vault_path", vaultPath)
 		}
 	}
 
@@ -121,11 +127,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status = http.StatusInternalServerError
 		http.Error(w, "failed to render file", status)
-		s.logger.Error("render failed", "path", relPath, "renderer", renderer.Name(), "error", err)
+		s.logger.Error("render failed", "repo", repoName, "path", relPath, "renderer", renderer.Name(), "error", err)
 		return
 	}
 
 	w.Header().Set("Content-Type", resp.ContentType)
+	w.Header().Set("X-Kalip-Repo", repoName)
 	w.Header().Set("X-Kalip-Renderer", renderer.Name())
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(resp.Body)
@@ -145,22 +152,25 @@ func (s *Server) authorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
 }
 
-func cleanRequestPath(u *url.URL) (string, error) {
+func cleanRequestPath(u *url.URL) (string, string, error) {
 	decoded, err := url.PathUnescape(u.EscapedPath())
 	if err != nil {
-		return "", fmt.Errorf("invalid path encoding")
+		return "", "", fmt.Errorf("invalid path encoding")
 	}
 	if decoded == "/" || decoded == "" {
-		return "", fmt.Errorf("file path is required")
+		return "", "", fmt.Errorf("repository and file path are required")
 	}
 	cleaned := path.Clean("/" + decoded)
-	if cleaned == "/" {
-		return "", fmt.Errorf("file path is required")
+	if cleaned == "/" || strings.Contains(cleaned, "\x00") {
+		return "", "", fmt.Errorf("invalid path")
 	}
-	if strings.Contains(cleaned, "\x00") {
-		return "", fmt.Errorf("invalid path")
+
+	parts := strings.SplitN(strings.TrimPrefix(cleaned, "/"), "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[1] == "." {
+		return "", "", fmt.Errorf("repository and file path are required")
 	}
-	return strings.TrimPrefix(cleaned, "/"), nil
+
+	return parts[0], parts[1], nil
 }
 
 func resolveRepoPath(repoRoot, relPath string) (string, error) {
