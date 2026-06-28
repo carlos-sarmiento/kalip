@@ -294,6 +294,28 @@ func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererSecretScalarOverridesErrorPlaceholder(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
+  password: error "missing secret",
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "app.jsonnet"): map[string]any{"password": "SECRET"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(resp.Body), `"password": "SECRET"`) {
+		t.Fatalf("body does not contain secret override: %s", resp.Body)
+	}
+}
+
 func TestJsonnetRendererMergesArrayObjectsPositionally(t *testing.T) {
 	root := t.TempDir()
 	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{

@@ -317,7 +317,7 @@ func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, erro
   if std.type(base) == "object" && std.type(patch) == "object" then
     base + {
       [key]:
-        if std.objectHasAll(base, key)
+        if std.objectHasAll(base, key) && (std.type(patch[key]) == "object" || std.type(patch[key]) == "array")
         then mergeSecrets(base[key], patch[key])
         else patch[key]
       for key in std.objectFields(patch)
