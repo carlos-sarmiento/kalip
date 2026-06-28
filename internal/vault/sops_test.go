@@ -41,6 +41,65 @@ func TestFindAllowsMissingVault(t *testing.T) {
 	}
 }
 
+func TestFindModuleSecretsPrefersFullFilename(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "app.libsonnet")
+	writeFile(t, target, "{}")
+	writeFile(t, filepath.Join(root, "app.secrets.sops.json"), `{"value":"stem"}`)
+	writeFile(t, filepath.Join(root, "app.libsonnet.secrets.sops.json"), `{"value":"full"}`)
+
+	loader := NewSOPSLoader(nil)
+	got, ok, err := loader.findModuleSecrets(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("expected module secrets")
+	}
+	if got != filepath.Join(root, "app.libsonnet.secrets.sops.json") {
+		t.Fatalf("module secrets = %q, want full filename secrets", got)
+	}
+}
+
+func TestFindModuleSecretsFallsBackToStemFilename(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "app.jsonnet")
+	writeFile(t, target, "{}")
+	writeFile(t, filepath.Join(root, "app.secrets.sops.json"), `{"value":"stem"}`)
+
+	loader := NewSOPSLoader(nil)
+	got, ok, err := loader.findModuleSecrets(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("expected module secrets")
+	}
+	if got != filepath.Join(root, "app.secrets.sops.json") {
+		t.Fatalf("module secrets = %q, want stem filename secrets", got)
+	}
+}
+
+func TestFindModuleSecretsRejectsSymlinkedSecrets(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "app.libsonnet")
+	writeFile(t, target, "{}")
+	outside := filepath.Join(t.TempDir(), "app.libsonnet.secrets.sops.json")
+	writeFile(t, outside, `{"value":"secret"}`)
+	if err := os.Symlink(outside, filepath.Join(root, "app.libsonnet.secrets.sops.json")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	loader := NewSOPSLoader(nil)
+	_, ok, err := loader.findModuleSecrets(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("expected symlinked module secrets to be ignored")
+	}
+}
+
 func TestFindRejectsSymlinkedVault(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "app.jsonnet")

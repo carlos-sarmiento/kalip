@@ -4,7 +4,7 @@ Kalip is a small HTTP config rendering service.
 
 It maps the first URL path segment to a configured Git repository, clones that repository over SSH, maps the remaining URL path to a file in the checkout, and dispatches the file to a renderer plugin. The initial renderer set supports:
 
-- `.jsonnet` — evaluates Jsonnet and injects an optional decrypted SOPS vault as `std.extVar("vault")`.
+- `.jsonnet` — evaluates Jsonnet, injects optional decrypted SOPS data, and automatically merges per-module sibling secrets.
 - `.json` — returns the JSON file from the repository as-is.
 
 HTTPS termination is intentionally out of scope. Kalip only speaks HTTP and is expected to sit behind a reverse proxy.
@@ -18,7 +18,7 @@ GET /<repo-name>/path/in/repo/file.jsonnet
   -> clone/update that Git repository
   -> resolve the remaining path inside the checkout
   -> select renderer by extension
-  -> load optional adjacent SOPS vault when the renderer needs one
+  -> load optional adjacent SOPS data when the renderer needs it
   -> render/read file
   -> return response
 ```
@@ -81,7 +81,7 @@ A request to `/configs/env/prod/app.jsonnet` renders `env/prod/app.jsonnet` from
 
 ## Vault lookup
 
-Vaults are optional. Missing vaults are not an error; Jsonnet receives an empty object.
+Vaults and module secrets are optional. Missing files are not an error; Jsonnet receives empty objects.
 
 For a request to `/configs/env/prod/app.jsonnet`, Kalip checks `env/prod` in the `configs` repository in this order:
 
@@ -102,6 +102,13 @@ sops --decrypt --output-type json <vault>
 
 The resulting JSON value is passed to Jsonnet as external code named `vault`. Renderers that do not need vault data, such as the JSON renderer, do not attempt decryption.
 
+For Jsonnet modules, Kalip also checks each loaded `.jsonnet` or `.libsonnet` file for a sibling secrets file:
+
+1. `<filename>.secrets.sops.json`, such as `app.jsonnet.secrets.sops.json` or `shared.libsonnet.secrets.sops.json`
+2. `<stem>.secrets.sops.json`, such as `app.secrets.sops.json` or `shared.secrets.sops.json`
+
+Those module secrets are decrypted by Kalip, exposed inside that module as `kalip.secrets`, and automatically merged into the module output when the output is an object. Non-object module outputs, such as functions, are returned unchanged. Symlinked secrets are ignored, and candidates are resolved inside the module's directory before decryption.
+
 ## Jsonnet usage
 
 Example `app.jsonnet`:
@@ -115,6 +122,38 @@ local vault = std.extVar('vault');
   },
 }
 ```
+
+Per-module secrets can be kept next to the Jsonnet file and do not require Jsonnet to run SOPS:
+
+```text
+env/prod/app.jsonnet
+env/prod/app.jsonnet.secrets.sops.json
+env/prod/database.libsonnet
+env/prod/database.libsonnet.secrets.sops.json
+```
+
+Example `database.libsonnet`:
+
+```jsonnet
+{
+  database: {
+    host: 'db.internal',
+    username: kalip.secrets.username,
+  },
+}
+```
+
+If `database.libsonnet.secrets.sops.json` decrypts to:
+
+```json
+{
+  "database": {
+    "password": "secret"
+  }
+}
+```
+
+then importing `database.libsonnet` returns the public object with the decrypted password merged into `database`. The reserved `kalip.withSecrets(value)` helper is also available if a module needs to explicitly merge a nested object.
 
 Request:
 

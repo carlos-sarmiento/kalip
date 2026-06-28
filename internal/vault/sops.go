@@ -24,8 +24,17 @@ func NewSOPSLoader(names []string) SOPSLoader {
 
 func (l SOPSLoader) Load(ctx context.Context, targetPath string) (any, string, error) {
 	vaultPath, ok, err := l.find(targetPath)
-	if err != nil {
-		return nil, "", err
+	return l.loadPath(ctx, vaultPath, ok, err)
+}
+
+func (l SOPSLoader) LoadModuleSecrets(ctx context.Context, targetPath string) (any, string, error) {
+	vaultPath, ok, err := l.findModuleSecrets(targetPath)
+	return l.loadPath(ctx, vaultPath, ok, err)
+}
+
+func (l SOPSLoader) loadPath(ctx context.Context, vaultPath string, ok bool, findErr error) (any, string, error) {
+	if findErr != nil {
+		return nil, "", findErr
 	}
 	if !ok {
 		return map[string]any{}, "", nil
@@ -49,15 +58,10 @@ func (l SOPSLoader) Load(ctx context.Context, targetPath string) (any, string, e
 }
 
 func (l SOPSLoader) find(targetPath string) (string, bool, error) {
-	dir, err := filepath.Abs(filepath.Dir(targetPath))
+	dir, base, _, err := vaultTarget(targetPath)
 	if err != nil {
-		return "", false, fmt.Errorf("resolve vault target directory: %w", err)
+		return "", false, err
 	}
-	dir, err = filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", false, fmt.Errorf("resolve vault target directory symlinks: %w", err)
-	}
-	base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
 
 	candidates := make([]string, 0, len(l.names)+6)
 	for _, ext := range []string{"json", "yaml", "yml"} {
@@ -72,7 +76,37 @@ func (l SOPSLoader) find(targetPath string) (string, bool, error) {
 		}
 		candidates = append(candidates, filepath.Join(dir, name))
 	}
+	return findVaultCandidate(dir, candidates)
+}
 
+func (l SOPSLoader) findModuleSecrets(targetPath string) (string, bool, error) {
+	dir, base, filename, err := vaultTarget(targetPath)
+	if err != nil {
+		return "", false, err
+	}
+
+	candidates := []string{
+		filepath.Join(dir, filename+".secrets.sops.json"),
+		filepath.Join(dir, base+".secrets.sops.json"),
+	}
+	return findVaultCandidate(dir, candidates)
+}
+
+func vaultTarget(targetPath string) (dir string, base string, filename string, err error) {
+	dir, err = filepath.Abs(filepath.Dir(targetPath))
+	if err != nil {
+		return "", "", "", fmt.Errorf("resolve vault target directory: %w", err)
+	}
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", "", "", fmt.Errorf("resolve vault target directory symlinks: %w", err)
+	}
+	filename = filepath.Base(targetPath)
+	base = strings.TrimSuffix(filename, filepath.Ext(filename))
+	return dir, base, filename, nil
+}
+
+func findVaultCandidate(dir string, candidates []string) (string, bool, error) {
 	seen := map[string]struct{}{}
 	for _, candidate := range candidates {
 		if _, exists := seen[candidate]; exists {

@@ -34,6 +34,68 @@ func TestJsonnetRendererInjectsVault(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererMergesPerModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
+  app: "public",
+  lib: import "lib.libsonnet",
+}`)
+	writeRenderTestFile(t, filepath.Join(root, "lib.libsonnet"), `{
+  name: "lib",
+}`)
+
+	loader := fakeModuleSecrets{
+		filepath.Join(root, "app.jsonnet"): map[string]any{
+			"appSecret": "entry",
+		},
+		filepath.Join(root, "lib.libsonnet"): map[string]any{
+			"libSecret": "imported",
+		},
+	}
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot:      root,
+		RelPath:       "app.jsonnet",
+		Vault:         map[string]any{},
+		ModuleSecrets: loader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{
+		`"appSecret": "entry"`,
+		`"libSecret": "imported"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body does not contain %s: %s", want, body)
+		}
+	}
+}
+
+func TestJsonnetRendererExposesPerModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `import "lib.libsonnet"`)
+	writeRenderTestFile(t, filepath.Join(root, "lib.libsonnet"), `{
+  token: kalip.secrets.token,
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "lib.libsonnet"): map[string]any{"token": "from-lib-secret"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(resp.Body), `"token": "from-lib-secret"`) {
+		t.Fatalf("body does not contain module secret: %s", resp.Body)
+	}
+}
+
 func TestJsonnetRendererImportsFromRepoRoot(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "nested"), 0o700); err != nil {
@@ -119,5 +181,32 @@ func TestJsonnetRendererRejectsSymlinkImportEscape(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "escapes repo root") {
 		t.Fatalf("expected repo-root escape error, got %v", err)
+	}
+}
+
+type fakeModuleSecrets map[string]any
+
+func (f fakeModuleSecrets) LoadModuleSecrets(_ context.Context, path string) (any, string, error) {
+	for key, value := range f {
+		if samePath(key, path) {
+			return value, key + ".secrets.sops.json", nil
+		}
+	}
+	return map[string]any{}, "", nil
+}
+
+func samePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && absA == absB
+}
+
+func writeRenderTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

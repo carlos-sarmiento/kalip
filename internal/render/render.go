@@ -6,10 +6,15 @@ import (
 )
 
 type Request struct {
-	RepoRoot string
-	RelPath  string
-	AbsPath  string
-	Vault    any
+	RepoRoot      string
+	RelPath       string
+	AbsPath       string
+	Vault         any
+	ModuleSecrets ModuleSecretsLoader
+}
+
+type ModuleSecretsLoader interface {
+	LoadModuleSecrets(context.Context, string) (any, string, error)
 }
 
 type Response struct {

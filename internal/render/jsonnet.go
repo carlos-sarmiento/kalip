@@ -46,7 +46,7 @@ func (JsonnetRenderer) Render(ctx context.Context, req Request) (Response, error
 		absPath = filepath.Join(req.RepoRoot, filepath.FromSlash(req.RelPath))
 	}
 
-	importer, err := newSafeImporter(req.RepoRoot)
+	importer, err := newSafeImporter(ctx, req.RepoRoot, req.ModuleSecrets)
 	if err != nil {
 		return Response{}, err
 	}
@@ -64,11 +64,13 @@ func (JsonnetRenderer) Render(ctx context.Context, req Request) (Response, error
 }
 
 type safeImporter struct {
-	root  string
-	cache map[string]jsonnet.Contents
+	ctx           context.Context
+	root          string
+	moduleSecrets ModuleSecretsLoader
+	cache         map[string]jsonnet.Contents
 }
 
-func newSafeImporter(root string) (*safeImporter, error) {
+func newSafeImporter(ctx context.Context, root string, moduleSecrets ModuleSecretsLoader) (*safeImporter, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return nil, fmt.Errorf("resolve jsonnet import root: %w", err)
@@ -77,7 +79,7 @@ func newSafeImporter(root string) (*safeImporter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve jsonnet import root symlinks: %w", err)
 	}
-	return &safeImporter{root: realRoot, cache: map[string]jsonnet.Contents{}}, nil
+	return &safeImporter{ctx: ctx, root: realRoot, moduleSecrets: moduleSecrets, cache: map[string]jsonnet.Contents{}}, nil
 }
 
 func (i *safeImporter) Import(importedFrom, importedPath string) (jsonnet.Contents, string, error) {
@@ -141,9 +143,49 @@ func (i *safeImporter) importCandidate(candidate string) (jsonnet.Contents, stri
 	if err != nil {
 		return jsonnet.Contents{}, "", err
 	}
+	body, err = i.withModuleSecrets(realCandidate, body)
+	if err != nil {
+		return jsonnet.Contents{}, "", err
+	}
 	contents := jsonnet.MakeContentsRaw(body)
 	i.cache[realCandidate] = contents
 	return contents, realCandidate, nil
+}
+
+func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, error) {
+	if i.moduleSecrets == nil || !isJsonnetModule(path) {
+		return body, nil
+	}
+
+	secrets, _, err := i.moduleSecrets.LoadModuleSecrets(i.ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("load module secrets %s: %w", path, err)
+	}
+	if secrets == nil {
+		secrets = map[string]any{}
+	}
+	secretsJSON, err := json.Marshal(secrets)
+	if err != nil {
+		return nil, fmt.Errorf("marshal module secrets %s: %w", path, err)
+	}
+
+	wrapped := fmt.Sprintf(`local kalip = {
+  secrets: %s,
+  withSecrets(output)::
+    if std.type(output) == "object" && std.type(self.secrets) == "object"
+    then std.mergePatch(output, self.secrets)
+    else output,
+};
+kalip.withSecrets(
+%s
+)
+`, secretsJSON, body)
+	return []byte(wrapped), nil
+}
+
+func isJsonnetModule(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return ext == ".jsonnet" || ext == ".libsonnet"
 }
 
 func insideRoot(root, candidate string) bool {
