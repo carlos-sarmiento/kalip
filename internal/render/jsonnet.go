@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	jsonnet "github.com/google/go-jsonnet"
 	"github.com/google/go-jsonnet/ast"
@@ -236,7 +239,9 @@ func (i *safeImporter) rewriteEvaluatedImports(path string, body []byte) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	rewriteImportNodes(node, i.wrapImportPath)
+	if err := rewriteImportNodes(node, i.wrapImportPath); err != nil {
+		return nil, err
+	}
 
 	formatted, err := formatter.FormatNode(node, finalFodder, formatter.DefaultOptions())
 	if err != nil {
@@ -245,57 +250,152 @@ func (i *safeImporter) rewriteEvaluatedImports(path string, body []byte) ([]byte
 	return []byte(formatted), nil
 }
 
-func rewriteImportNodes(node ast.Node, wrapImportPath func(string) string) {
+func rewriteImportNodes(node ast.Node, wrapImportPath func(string) string) error {
 	visited := map[uintptr]bool{}
-	var walk func(reflect.Value)
-	walk = func(value reflect.Value) {
+	var walk func(reflect.Value) error
+	walk = func(value reflect.Value) error {
 		if !value.IsValid() {
-			return
+			return nil
 		}
 		if value.Kind() == reflect.Interface {
 			if value.IsNil() {
-				return
+				return nil
 			}
-			walk(value.Elem())
-			return
+			return walk(value.Elem())
 		}
 		if value.Kind() == reflect.Pointer {
 			if value.IsNil() {
-				return
+				return nil
 			}
 			ptr := value.Pointer()
 			if visited[ptr] {
-				return
+				return nil
 			}
 			visited[ptr] = true
 
 			if value.Type() == reflect.TypeOf((*ast.Import)(nil)) {
 				imp := value.Interface().(*ast.Import)
-				if !isWrappedImportPath(imp.File.Value) {
-					imp.File.Value = wrapImportPath(imp.File.Value)
+				path, err := jsonnetLiteralStringValue(imp.File)
+				if err != nil {
+					return err
 				}
-				return
+				if !strings.Contains(path, "\x00") {
+					imp.File.Value = wrapImportPath(path)
+				}
+				return nil
 			}
-			walk(value.Elem())
-			return
+			return walk(value.Elem())
 		}
 
 		switch value.Kind() {
 		case reflect.Struct:
 			for index := range value.NumField() {
-				walk(value.Field(index))
+				if err := walk(value.Field(index)); err != nil {
+					return err
+				}
 			}
 		case reflect.Slice, reflect.Array:
 			for index := range value.Len() {
-				walk(value.Index(index))
+				if err := walk(value.Index(index)); err != nil {
+					return err
+				}
 			}
 		case reflect.Map:
 			for _, key := range value.MapKeys() {
-				walk(value.MapIndex(key))
+				if err := walk(value.MapIndex(key)); err != nil {
+					return err
+				}
 			}
 		}
+		return nil
 	}
-	walk(reflect.ValueOf(node))
+	return walk(reflect.ValueOf(node))
+}
+
+func jsonnetLiteralStringValue(lit *ast.LiteralString) (string, error) {
+	if !lit.Kind.FullyEscaped() {
+		return lit.Value, nil
+	}
+	return jsonnetStringUnescape(lit.Value)
+}
+
+func jsonnetStringUnescape(s string) (string, error) {
+	var buf bytes.Buffer
+	for index := 0; index < len(s); {
+		r, width := utf8.DecodeRuneInString(s[index:])
+		index += width
+		switch r {
+		case '\\':
+			if index >= len(s) {
+				return "", fmt.Errorf("truncated escape sequence in string literal")
+			}
+			escaped, escapedWidth := utf8.DecodeRuneInString(s[index:])
+			index += escapedWidth
+			switch escaped {
+			case '"':
+				buf.WriteRune('"')
+			case '\'':
+				buf.WriteRune('\'')
+			case '\\':
+				buf.WriteRune('\\')
+			case '/':
+				buf.WriteRune('/')
+			case 'b':
+				buf.WriteRune('\b')
+			case 'f':
+				buf.WriteRune('\f')
+			case 'n':
+				buf.WriteRune('\n')
+			case 'r':
+				buf.WriteRune('\r')
+			case 't':
+				buf.WriteRune('\t')
+			case 'u':
+				decoded, nextIndex, err := decodeJsonnetUnicodeEscape(s, index)
+				if err != nil {
+					return "", err
+				}
+				index = nextIndex
+				buf.WriteRune(decoded)
+			default:
+				return "", fmt.Errorf("unknown escape sequence in string literal: \\%c", escaped)
+			}
+		default:
+			buf.WriteRune(r)
+		}
+	}
+	return buf.String(), nil
+}
+
+func decodeJsonnetUnicodeEscape(s string, index int) (rune, int, error) {
+	if index+4 > len(s) {
+		return 0, index, fmt.Errorf("truncated unicode escape sequence in string literal")
+	}
+	codeBytes, err := hex.DecodeString(s[index : index+4])
+	if err != nil {
+		return 0, index, fmt.Errorf("unicode escape sequence was malformed: %s", s[index:index+4])
+	}
+	index += 4
+	code := rune(int(codeBytes[0])*256 + int(codeBytes[1]))
+	if !utf16.IsSurrogate(code) {
+		return code, index, nil
+	}
+
+	highSurrogate := code
+	if index+6 > len(s) {
+		return 0, index, fmt.Errorf("truncated unicode surrogate pair escape sequence in string literal")
+	}
+	if s[index:index+2] != "\\u" {
+		return 0, index, fmt.Errorf("unicode surrogate pair escape sequence missing low surrogate in string literal")
+	}
+	index += 2
+	codeBytes, err = hex.DecodeString(s[index : index+4])
+	if err != nil {
+		return 0, index, fmt.Errorf("unicode low surrogate escape sequence was malformed: %s", s[index:index+4])
+	}
+	index += 4
+	lowSurrogate := rune(int(codeBytes[0])*256 + int(codeBytes[1]))
+	return utf16.DecodeRune(highSurrogate, lowSurrogate), index, nil
 }
 
 func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, error) {

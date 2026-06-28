@@ -306,6 +306,34 @@ func TestJsonnetRendererPreservesThisFileWithModuleSecrets(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererDecodesEscapedEvaluatedImportPaths(t *testing.T) {
+	root := t.TempDir()
+	libPath := filepath.Join(root, "lib.libsonnet")
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `import "lib\u002elibsonnet"`)
+	writeRenderTestFile(t, libPath, `{
+  ok: true,
+  token: kalip.secrets.token,
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			libPath: map[string]any{"token": "SECRET"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{`"ok": true`, `"token": "SECRET"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body does not contain %s: %s", want, body)
+		}
+	}
+}
+
 func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
 	root := t.TempDir()
 	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local lib = import "lib.libsonnet";
