@@ -102,6 +102,16 @@ sops --decrypt --output-type json <vault>
 
 The resulting JSON value is passed to Jsonnet as external code named `vault`. Renderers that do not need vault data, such as the JSON renderer, do not attempt decryption.
 
+Kalip does not manage SOPS keys. The Kalip process must run in an environment where `sops --decrypt` already works for the repository files. For example, when using SOPS with age, pass the age identity to Kalip with one of SOPS' normal mechanisms, such as:
+
+```sh
+export SOPS_AGE_KEY_FILE=/run/secrets/sops-age-key.txt
+# or
+export SOPS_AGE_KEY='AGE-SECRET-KEY-...'
+```
+
+Other SOPS backends, such as GPG, AWS KMS, GCP KMS, Azure Key Vault, or Vault, work the same way: configure SOPS credentials in the Kalip runtime environment, then Kalip invokes the local `sops` binary.
+
 For Jsonnet modules, Kalip also checks each loaded `.jsonnet` or `.libsonnet` file for a sibling secrets file:
 
 1. `<filename>.secrets.sops.json`, such as `app.jsonnet.secrets.sops.json` or `shared.libsonnet.secrets.sops.json`
@@ -154,6 +164,45 @@ If `database.libsonnet.secrets.sops.json` decrypts to:
 ```
 
 then importing `database.libsonnet` returns the public object with the decrypted password merged into `database`. The reserved `kalip.withSecrets(value)` helper is also available if a module needs to explicitly merge a nested object.
+
+### Creating encrypted secrets files
+
+Create encrypted SOPS files in the repository using normal SOPS tooling. One common age-based setup is:
+
+```yaml
+# .sops.yaml
+creation_rules:
+  - path_regex: '.*\.sops\.json$'
+    age: age1exampleexampleexampleexampleexampleexampleexampleexample
+```
+
+Then create a plaintext JSON file outside the repository or in a temporary location:
+
+```json
+{
+  "database": {
+    "password": "super-secret"
+  }
+}
+```
+
+Encrypt it into the sibling file Kalip will discover:
+
+```sh
+sops --encrypt \
+  --input-type json \
+  --output-type json \
+  --output env/prod/database.libsonnet.secrets.sops.json \
+  /tmp/database.secrets.json
+```
+
+Commit only the encrypted `*.secrets.sops.json` file, not the plaintext source. To verify what Kalip will see:
+
+```sh
+sops --decrypt --output-type json env/prod/database.libsonnet.secrets.sops.json
+```
+
+At runtime, make sure the same decryption material is available to Kalip, for example by mounting an age key file and setting `SOPS_AGE_KEY_FILE` in the service environment.
 
 Request:
 
