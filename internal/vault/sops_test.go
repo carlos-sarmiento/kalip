@@ -41,6 +41,39 @@ func TestFindAllowsMissingVault(t *testing.T) {
 	}
 }
 
+func TestFindRejectsSymlinkedVault(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "app.jsonnet")
+	writeFile(t, target, "{}")
+	outside := filepath.Join(t.TempDir(), "outside.sops.yaml")
+	writeFile(t, outside, "secret")
+	if err := os.Symlink(outside, filepath.Join(root, "app.sops.yaml")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	loader := NewSOPSLoader([]string{"vault.sops.yaml"})
+	_, ok, err := loader.find(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("expected symlinked vault to be ignored")
+	}
+}
+
+func TestFindRejectsVaultNameTraversal(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "app.jsonnet")
+	writeFile(t, target, "{}")
+	writeFile(t, filepath.Join(root, "..", "vault.sops.yaml"), "secret")
+
+	loader := NewSOPSLoader([]string{"../vault.sops.yaml"})
+	_, _, err := loader.find(target)
+	if err == nil {
+		t.Fatal("expected traversal vault name error")
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

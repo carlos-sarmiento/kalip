@@ -49,7 +49,14 @@ func (l SOPSLoader) Load(ctx context.Context, targetPath string) (any, string, e
 }
 
 func (l SOPSLoader) find(targetPath string) (string, bool, error) {
-	dir := filepath.Dir(targetPath)
+	dir, err := filepath.Abs(filepath.Dir(targetPath))
+	if err != nil {
+		return "", false, fmt.Errorf("resolve vault target directory: %w", err)
+	}
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve vault target directory symlinks: %w", err)
+	}
 	base := strings.TrimSuffix(filepath.Base(targetPath), filepath.Ext(targetPath))
 
 	candidates := make([]string, 0, len(l.names)+6)
@@ -60,6 +67,9 @@ func (l SOPSLoader) find(targetPath string) (string, bool, error) {
 		)
 	}
 	for _, name := range l.names {
+		if err := validateVaultName(name); err != nil {
+			return "", false, err
+		}
 		candidates = append(candidates, filepath.Join(dir, name))
 	}
 
@@ -70,9 +80,26 @@ func (l SOPSLoader) find(targetPath string) (string, bool, error) {
 		}
 		seen[candidate] = struct{}{}
 
-		info, err := os.Stat(candidate)
+		candidate, err := filepath.Abs(candidate)
+		if err != nil {
+			return "", false, fmt.Errorf("resolve vault candidate %s: %w", candidate, err)
+		}
+		if !isWithin(candidate, dir) {
+			continue
+		}
+
+		info, err := os.Lstat(candidate)
 		switch {
+		case err == nil && info.Mode()&os.ModeSymlink != 0:
+			continue
 		case err == nil && !info.IsDir():
+			resolved, err := filepath.EvalSymlinks(candidate)
+			if err != nil {
+				return "", false, fmt.Errorf("resolve vault candidate symlinks %s: %w", candidate, err)
+			}
+			if !isWithin(resolved, dir) {
+				continue
+			}
 			return candidate, true, nil
 		case err == nil && info.IsDir():
 			continue
@@ -84,4 +111,20 @@ func (l SOPSLoader) find(targetPath string) (string, bool, error) {
 	}
 
 	return "", false, nil
+}
+
+func validateVaultName(name string) error {
+	if filepath.IsAbs(name) {
+		return fmt.Errorf("vault name %q must be relative", name)
+	}
+	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
+		if part == ".." {
+			return fmt.Errorf("vault name %q must not contain ..", name)
+		}
+	}
+	return nil
+}
+
+func isWithin(path, root string) bool {
+	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
 }

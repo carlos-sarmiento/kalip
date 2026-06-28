@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -98,6 +99,17 @@ func (cfg Config) Validate() error {
 	}
 	if len(cfg.VaultNames) == 0 {
 		errs = append(errs, errors.New("vaultNames cannot be empty"))
+	}
+	for _, name := range cfg.VaultNames {
+		if filepath.IsAbs(name) {
+			errs = append(errs, fmt.Errorf("vaultNames entry %q must be relative", name))
+		}
+		for _, part := range strings.Split(filepath.ToSlash(name), "/") {
+			if part == ".." {
+				errs = append(errs, fmt.Errorf("vaultNames entry %q must not contain ..", name))
+				break
+			}
+		}
 	}
 	if len(cfg.Repositories) == 0 {
 		errs = append(errs, errors.New("at least one repository is required"))

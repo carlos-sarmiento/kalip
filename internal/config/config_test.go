@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +51,28 @@ func TestLoadRequiresToken(t *testing.T) {
 
 	if _, err := Load(path); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestLoadRejectsUnsafeVaultNames(t *testing.T) {
+	t.Setenv("KALIP_TOKEN", "secret-token")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := []byte(`vaultNames:
+  - ../vault.sops.yaml
+  - /etc/secrets.sops.yaml
+repositories:
+  configs:
+    url: ssh://git@example.com/org/configs.git
+`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "must not contain ..") || !strings.Contains(err.Error(), "must be relative") {
+		t.Fatalf("error = %v, want vault name validation", err)
 	}
 }
