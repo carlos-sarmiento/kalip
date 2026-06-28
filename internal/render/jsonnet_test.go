@@ -96,6 +96,60 @@ func TestJsonnetRendererExposesPerModuleSecrets(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererPreservesHiddenFieldsWithoutModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local lib = import "lib.libsonnet";
+{
+  value: lib.helper(2),
+}`)
+	writeRenderTestFile(t, filepath.Join(root, "lib.libsonnet"), `{
+  helper(x):: x + 1,
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot:      root,
+		RelPath:       "app.jsonnet",
+		Vault:         map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(resp.Body), `"value": 3`) {
+		t.Fatalf("body does not contain hidden helper result: %s", resp.Body)
+	}
+}
+
+func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local lib = import "lib.libsonnet";
+{
+  value: lib.helper(2),
+  secret: lib.secret,
+}`)
+	writeRenderTestFile(t, filepath.Join(root, "lib.libsonnet"), `{
+  helper(x):: x + 1,
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "lib.libsonnet"): map[string]any{"secret": "merged"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{`"value": 3`, `"secret": "merged"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body does not contain %s: %s", want, body)
+		}
+	}
+}
+
 func TestJsonnetRendererImportsFromRepoRoot(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "nested"), 0o700); err != nil {

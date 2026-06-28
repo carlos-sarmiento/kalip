@@ -157,7 +157,7 @@ func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, erro
 		return body, nil
 	}
 
-	secrets, _, err := i.moduleSecrets.LoadModuleSecrets(i.ctx, path)
+	secrets, secretsPath, err := i.moduleSecrets.LoadModuleSecrets(i.ctx, path)
 	if err != nil {
 		return nil, fmt.Errorf("load module secrets %s: %w", path, err)
 	}
@@ -168,18 +168,32 @@ func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, erro
 	if err != nil {
 		return nil, fmt.Errorf("marshal module secrets %s: %w", path, err)
 	}
+	applySecrets := "false"
+	if secretsPath != "" {
+		applySecrets = "true"
+	}
 
 	wrapped := fmt.Sprintf(`local kalip = {
   secrets: %s,
+  mergeSecrets(base, patch)::
+    if std.type(base) == "object" && std.type(patch) == "object" then
+      base + {
+        [key]:
+          if std.objectHasAll(base, key) && std.type(base[key]) == "object" && std.type(patch[key]) == "object"
+          then self.mergeSecrets(base[key], patch[key])
+          else patch[key]
+        for key in std.objectFields(patch)
+      }
+    else patch,
   withSecrets(output)::
-    if std.type(output) == "object" && std.type(self.secrets) == "object"
-    then std.mergePatch(output, self.secrets)
+    if %s && std.type(output) == "object" && std.type(self.secrets) == "object"
+    then self.mergeSecrets(output, self.secrets)
     else output,
 };
 kalip.withSecrets(
 %s
 )
-`, secretsJSON, body)
+`, secretsJSON, applySecrets, body)
 	return []byte(wrapped), nil
 }
 
