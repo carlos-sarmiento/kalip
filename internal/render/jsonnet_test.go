@@ -237,6 +237,33 @@ func TestJsonnetRendererPreservesRawImportsWithModuleSecrets(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererRejectsForgeableWrappedRawImportWithModuleSecrets(t *testing.T) {
+	for name, app := range map[string]string{
+		"importstr": `{raw: importstr "\u0000kalip-wrap\u0000snippet.libsonnet"}`,
+		"importbin": `{raw: importbin "\u0000kalip-wrap\u0000snippet.libsonnet"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), app)
+			writeRenderTestFile(t, filepath.Join(root, "snippet.libsonnet"), `{
+  password: kalip.secrets.password,
+}`)
+
+			_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+				RepoRoot: root,
+				RelPath:  "app.jsonnet",
+				Vault:    map[string]any{},
+				ModuleSecrets: fakeModuleSecrets{
+					filepath.Join(root, "snippet.libsonnet"): map[string]any{"password": "SECRET"},
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "reserved internal wrapper prefix") {
+				t.Fatalf("expected reserved wrapper import error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
 	root := t.TempDir()
 	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local lib = import "lib.libsonnet";
