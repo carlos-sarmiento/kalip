@@ -186,6 +186,57 @@ func TestJsonnetRendererPreservesRawImportWithoutModuleSecrets(t *testing.T) {
 	}
 }
 
+func TestJsonnetRendererPreservesRawImportsWithModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	snippet := `{
+  password: kalip.secrets.password,
+}`
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
+  rawString: importstr "snippet.libsonnet",
+  rawBytes: importbin "snippet.libsonnet",
+  evaluated: import "snippet.libsonnet",
+}`)
+	writeRenderTestFile(t, filepath.Join(root, "snippet.libsonnet"), snippet)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "snippet.libsonnet"): map[string]any{"password": "SECRET"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got struct {
+		RawString string            `json:"rawString"`
+		RawBytes  []int             `json:"rawBytes"`
+		Evaluated map[string]string `json:"evaluated"`
+	}
+	if err := json.Unmarshal(resp.Body, &got); err != nil {
+		t.Fatalf("unmarshal response: %v; body: %s", err, resp.Body)
+	}
+	if got.RawString != snippet {
+		t.Fatalf("raw string import = %q, want %q", got.RawString, snippet)
+	}
+	if len(got.RawBytes) != len(snippet) {
+		t.Fatalf("raw binary length = %d, want %d", len(got.RawBytes), len(snippet))
+	}
+	for index, want := range []byte(snippet) {
+		if got.RawBytes[index] != int(want) {
+			t.Fatalf("raw binary byte %d = %d, want %d", index, got.RawBytes[index], want)
+		}
+	}
+	if got.Evaluated["password"] != "SECRET" {
+		t.Fatalf("evaluated import did not receive module secrets: %s", resp.Body)
+	}
+	if strings.Contains(got.RawString, "SECRET") || strings.Contains(got.RawString, "local mergeSecrets") || strings.Contains(got.RawString, "kalip.withSecrets") {
+		t.Fatalf("raw import leaked wrapper/secrets: %q", got.RawString)
+	}
+}
+
 func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
 	root := t.TempDir()
 	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local lib = import "lib.libsonnet";

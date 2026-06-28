@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	jsonnet "github.com/google/go-jsonnet"
+	"github.com/google/go-jsonnet/ast"
+	"github.com/google/go-jsonnet/formatter"
 )
 
 type JsonnetRenderer struct{}
@@ -55,13 +58,15 @@ func (JsonnetRenderer) Render(ctx context.Context, req Request) (Response, error
 	vm.Importer(importer)
 	vm.ExtCode("vault", string(vaultJSON))
 
-	output, err := vm.EvaluateFile(absPath)
+	output, err := vm.EvaluateFile(wrappedImportPath(absPath))
 	if err != nil {
 		return Response{}, fmt.Errorf("evaluate jsonnet: %w", err)
 	}
 
 	return Response{Body: []byte(output), ContentType: "application/json"}, nil
 }
+
+const wrappedImportPrefix = "\x00kalip-wrap\x00"
 
 type safeImporter struct {
 	ctx           context.Context
@@ -83,14 +88,22 @@ func newSafeImporter(ctx context.Context, root string, moduleSecrets ModuleSecre
 }
 
 func (i *safeImporter) Import(importedFrom, importedPath string) (jsonnet.Contents, string, error) {
-	if strings.Contains(importedPath, "\x00") {
+	wrappedImport := isWrappedImportPath(importedPath)
+	if wrappedImport {
+		importedPath = unwrapImportPath(importedPath)
+	} else if strings.Contains(importedPath, "\x00") {
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", importedPath)
 	}
+
+	if isWrappedImportPath(importedFrom) {
+		importedFrom = unwrapImportPath(importedFrom)
+	}
+
 	if filepath.IsAbs(importedPath) {
 		if importedFrom != "" {
 			return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", importedPath)
 		}
-		return i.importCandidate(importedPath)
+		return i.importCandidate(importedPath, wrappedImport)
 	}
 
 	base := i.root
@@ -106,7 +119,7 @@ func (i *safeImporter) Import(importedFrom, importedPath string) (jsonnet.Conten
 
 	var missing []string
 	for _, candidate := range candidates {
-		contents, foundAt, err := i.importCandidate(candidate)
+		contents, foundAt, err := i.importCandidate(candidate, wrappedImport)
 		if err == nil {
 			return contents, foundAt, nil
 		}
@@ -119,7 +132,7 @@ func (i *safeImporter) Import(importedFrom, importedPath string) (jsonnet.Conten
 	return jsonnet.Contents{}, "", fmt.Errorf("couldn't open import %q inside repo root; tried %s", importedPath, strings.Join(missing, ", "))
 }
 
-func (i *safeImporter) importCandidate(candidate string) (jsonnet.Contents, string, error) {
+func (i *safeImporter) importCandidate(candidate string, wrappedImport bool) (jsonnet.Contents, string, error) {
 	absCandidate, err := filepath.Abs(candidate)
 	if err != nil {
 		return jsonnet.Contents{}, "", fmt.Errorf("resolve jsonnet import: %w", err)
@@ -136,20 +149,115 @@ func (i *safeImporter) importCandidate(candidate string) (jsonnet.Contents, stri
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", candidate)
 	}
 
-	if contents, ok := i.cache[realCandidate]; ok {
-		return contents, realCandidate, nil
+	cacheKey := realCandidate
+	foundAt := realCandidate
+	if wrappedImport {
+		cacheKey = wrappedImportPath(realCandidate)
+		foundAt = cacheKey
+	}
+	if contents, ok := i.cache[cacheKey]; ok {
+		return contents, foundAt, nil
 	}
 	body, err := os.ReadFile(realCandidate)
 	if err != nil {
 		return jsonnet.Contents{}, "", err
 	}
-	body, err = i.withModuleSecrets(realCandidate, body)
-	if err != nil {
-		return jsonnet.Contents{}, "", err
+	if wrappedImport {
+		body, err = rewriteEvaluatedImports(realCandidate, body)
+		if err != nil {
+			return jsonnet.Contents{}, "", err
+		}
+		body, err = i.withModuleSecrets(realCandidate, body)
+		if err != nil {
+			return jsonnet.Contents{}, "", err
+		}
 	}
 	contents := jsonnet.MakeContentsRaw(body)
-	i.cache[realCandidate] = contents
-	return contents, realCandidate, nil
+	i.cache[cacheKey] = contents
+	return contents, foundAt, nil
+}
+
+func wrappedImportPath(path string) string {
+	return wrappedImportPrefix + path
+}
+
+func isWrappedImportPath(path string) bool {
+	return strings.HasPrefix(path, wrappedImportPrefix)
+}
+
+func unwrapImportPath(path string) string {
+	return strings.TrimPrefix(path, wrappedImportPrefix)
+}
+
+func rewriteEvaluatedImports(path string, body []byte) ([]byte, error) {
+	if !isJsonnetModule(path) {
+		return body, nil
+	}
+
+	node, finalFodder, err := formatter.SnippetToRawAST(path, string(body))
+	if err != nil {
+		return nil, err
+	}
+	rewriteImportNodes(node)
+
+	formatted, err := formatter.FormatNode(node, finalFodder, formatter.DefaultOptions())
+	if err != nil {
+		return nil, err
+	}
+	return []byte(formatted), nil
+}
+
+func rewriteImportNodes(node ast.Node) {
+	visited := map[uintptr]bool{}
+	var walk func(reflect.Value)
+	walk = func(value reflect.Value) {
+		if !value.IsValid() {
+			return
+		}
+		if value.Kind() == reflect.Interface {
+			if value.IsNil() {
+				return
+			}
+			walk(value.Elem())
+			return
+		}
+		if value.Kind() == reflect.Pointer {
+			if value.IsNil() {
+				return
+			}
+			ptr := value.Pointer()
+			if visited[ptr] {
+				return
+			}
+			visited[ptr] = true
+
+			if value.Type() == reflect.TypeOf((*ast.Import)(nil)) {
+				imp := value.Interface().(*ast.Import)
+				if !isWrappedImportPath(imp.File.Value) {
+					imp.File.Value = wrappedImportPath(imp.File.Value)
+				}
+				return
+			}
+			walk(value.Elem())
+			return
+		}
+
+		switch value.Kind() {
+		case reflect.Struct:
+			for index := range value.NumField() {
+				walk(value.Field(index))
+			}
+		case reflect.Slice, reflect.Array:
+			for index := range value.Len() {
+				walk(value.Index(index))
+			}
+		case reflect.Map:
+			for _, key := range value.MapKeys() {
+				walk(value.MapIndex(key))
+			}
+		}
+	}
+	walk(reflect.ValueOf(node))
 }
 
 func (i *safeImporter) withModuleSecrets(path string, body []byte) ([]byte, error) {
