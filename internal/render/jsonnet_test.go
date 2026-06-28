@@ -264,6 +264,48 @@ func TestJsonnetRendererRejectsForgeableWrappedRawImportWithModuleSecrets(t *tes
 	}
 }
 
+func TestJsonnetRendererPreservesThisFileWithModuleSecrets(t *testing.T) {
+	root := t.TempDir()
+	appPath := filepath.Join(root, "app.jsonnet")
+	libPath := filepath.Join(root, "lib.libsonnet")
+	writeRenderTestFile(t, appPath, `{
+  here: std.thisFile,
+  lib: import "lib.libsonnet",
+}`)
+	writeRenderTestFile(t, libPath, `{
+  here: std.thisFile,
+}`)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			appPath: map[string]any{"appSecret": "entry"},
+			libPath: map[string]any{"libSecret": "imported"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got struct {
+		Here string `json:"here"`
+		Lib  struct {
+			Here string `json:"here"`
+		} `json:"lib"`
+	}
+	if err := json.Unmarshal(resp.Body, &got); err != nil {
+		t.Fatalf("unmarshal response: %v; body: %s", err, resp.Body)
+	}
+	if got.Here != appPath {
+		t.Fatalf("entry std.thisFile = %q, want %q; body: %s", got.Here, appPath, resp.Body)
+	}
+	if got.Lib.Here != libPath {
+		t.Fatalf("imported std.thisFile = %q, want %q; body: %s", got.Lib.Here, libPath, resp.Body)
+	}
+}
+
 func TestJsonnetRendererPreservesHiddenFieldsWithModuleSecrets(t *testing.T) {
 	root := t.TempDir()
 	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local lib = import "lib.libsonnet";

@@ -187,8 +187,9 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 	wrappedImport := wrappedImportID != ""
 	if wrappedImport {
 		i.wrappedImports[wrappedImportID] = realCandidate
-		cacheKey = wrappedImportID
-		foundAt = wrappedImportID
+	} else if isJsonnetModule(realCandidate) {
+		cacheKey = i.rawImportPath(realCandidate)
+		foundAt = cacheKey
 	}
 	if contents, ok := i.cache[cacheKey]; ok {
 		return contents, foundAt, nil
@@ -216,6 +217,10 @@ func (i *safeImporter) wrapImportPath(path string) string {
 	wrappedPath := fmt.Sprintf("%s%d", i.wrappedImportPrefix, len(i.wrappedImports))
 	i.wrappedImports[wrappedPath] = path
 	return wrappedPath
+}
+
+func (i *safeImporter) rawImportPath(path string) string {
+	return i.wrappedImportPrefix + "raw\x00" + path
 }
 
 func isWrappedImportPath(path string) bool {
