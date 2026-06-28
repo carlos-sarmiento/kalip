@@ -64,8 +64,11 @@ The runtime environment must also provide:
 
 - `git`
 - `sops`
+- `age`, when using SOPS age recipients and for runtime key/debug tooling
 - SSH configuration/private key able to read the configured repositories
 - whatever SOPS key material is required to decrypt the vaults
+
+The published container image includes `git`, `openssh-client`, `sops`, and `age`. Jsonnet evaluation is compiled into Kalip through the Go Jsonnet library, so the image does not need the `jsonnet` CLI.
 
 ## URL mapping
 

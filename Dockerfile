@@ -8,7 +8,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /out/kalip ./cmd/kalip
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates git openssh-client sops \
+RUN apk add --no-cache ca-certificates git openssh-client sops age \
     && addgroup -S -g 65532 kalip \
     && adduser -S -D -H -u 65532 -G kalip kalip \
     && mkdir -p /etc/kalip /var/lib/kalip \
