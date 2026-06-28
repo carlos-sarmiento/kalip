@@ -159,9 +159,11 @@ func TestJsonnetRendererPreservesRawImportWithoutModuleSecrets(t *testing.T) {
   helper(x):: x + 1,
 }`
 	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{
-  raw: importstr "snippet.jsonnet",
+  jsonnetRaw: importstr "snippet.jsonnet",
+  libsonnetRaw: importstr "snippet.libsonnet",
 }`)
 	writeRenderTestFile(t, filepath.Join(root, "snippet.jsonnet"), snippet)
+	writeRenderTestFile(t, filepath.Join(root, "snippet.libsonnet"), snippet)
 
 	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
 		RepoRoot:      root,
@@ -173,8 +175,11 @@ func TestJsonnetRendererPreservesRawImportWithoutModuleSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := string(resp.Body)
-	if !strings.Contains(body, `"raw": "{\n  helper(x):: x + 1,\n}"`) {
-		t.Fatalf("body does not contain raw snippet: %s", body)
+	for _, field := range []string{"jsonnetRaw", "libsonnetRaw"} {
+		want := `"` + field + `": "{\n  helper(x):: x + 1,\n}"`
+		if !strings.Contains(body, want) {
+			t.Fatalf("body does not contain raw snippet %s: %s", field, body)
+		}
 	}
 	if strings.Contains(body, "local mergeSecrets") || strings.Contains(body, "kalip.withSecrets") {
 		t.Fatalf("raw import contains module wrapper: %s", body)
