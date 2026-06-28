@@ -8,6 +8,7 @@ import (
 type Request struct {
 	RepoRoot string
 	RelPath  string
+	AbsPath  string
 	Vault    any
 }
 

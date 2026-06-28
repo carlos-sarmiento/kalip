@@ -66,6 +66,28 @@ func TestServeHTTPReturnsJSONFile(t *testing.T) {
 	}
 }
 
+func TestServeHTTPRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"secret": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "leak.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newTestServer(root)
+	req := httptest.NewRequest(http.MethodGet, "/configs/leak.json", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	res := httptest.NewRecorder()
+
+	srv.ServeHTTP(res, req)
+
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body=%s", res.Code, http.StatusBadRequest, res.Body.String())
+	}
+}
+
 func TestServeHTTPReturnsUnknownRepo(t *testing.T) {
 	root := t.TempDir()
 	srv := newTestServer(root)

@@ -27,7 +27,11 @@ func (JSONRenderer) NeedsVault() bool {
 }
 
 func (JSONRenderer) Render(_ context.Context, req Request) (Response, error) {
-	body, err := os.ReadFile(filepath.Join(req.RepoRoot, filepath.FromSlash(req.RelPath)))
+	path := req.AbsPath
+	if path == "" {
+		path = filepath.Join(req.RepoRoot, filepath.FromSlash(req.RelPath))
+	}
+	body, err := os.ReadFile(path)
 	if err != nil {
 		return Response{}, fmt.Errorf("read json file: %w", err)
 	}

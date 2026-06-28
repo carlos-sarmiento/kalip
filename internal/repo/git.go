@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -74,6 +75,8 @@ func (s *GitStore) Sync(ctx context.Context) (string, error) {
 		}
 	} else if err != nil {
 		return "", fmt.Errorf("inspect git checkout: %w", err)
+	} else if err := s.ensureOrigin(ctx, root); err != nil {
+		return "", err
 	}
 
 	if s.cfg.Ref != "" {
@@ -92,13 +95,33 @@ func (s *GitStore) Sync(ctx context.Context) (string, error) {
 	return root, nil
 }
 
+func (s *GitStore) ensureOrigin(ctx context.Context, root string) error {
+	output, err := s.output(ctx, "git", "-C", root, "remote", "get-url", "origin")
+	if err != nil {
+		return err
+	}
+	currentURL := strings.TrimSpace(string(output))
+	if currentURL == s.cfg.URL {
+		return nil
+	}
+	if err := s.run(ctx, "git", "-C", root, "remote", "set-url", "origin", s.cfg.URL); err != nil {
+		return err
+	}
+	s.logger.Info("updated git origin", "repo", s.cfg.Name, "old_url", currentURL, "new_url", s.cfg.URL)
+	return nil
+}
+
 func (s *GitStore) run(ctx context.Context, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	output, err := cmd.CombinedOutput()
+	output, err := s.output(ctx, name, args...)
 	if err != nil {
 		s.logger.Error("command failed", "repo", s.cfg.Name, "command", name, "args", args, "output", string(output), "error", err)
 		return fmt.Errorf("%s %v: %w: %s", name, args, err, string(output))
 	}
 	return nil
+}
+
+func (s *GitStore) output(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd.CombinedOutput()
 }

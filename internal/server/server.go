@@ -93,6 +93,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	absPath, err := resolveRepoPath(repoRoot, relPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+			http.Error(w, "not found", status)
+			return
+		}
 		status = http.StatusBadRequest
 		http.Error(w, err.Error(), status)
 		return
@@ -123,7 +128,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := renderer.Render(ctx, render.Request{RepoRoot: repoRoot, RelPath: relPath, Vault: vaultValue})
+	resp, err := renderer.Render(ctx, render.Request{RepoRoot: repoRoot, RelPath: relPath, AbsPath: absPath, Vault: vaultValue})
 	if err != nil {
 		status = http.StatusInternalServerError
 		http.Error(w, "failed to render file", status)
@@ -178,9 +183,20 @@ func resolveRepoPath(repoRoot, relPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve repo root: %w", err)
 	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root symlinks: %w", err)
+	}
 	candidate, err := filepath.Abs(filepath.Join(root, filepath.FromSlash(relPath)))
 	if err != nil {
 		return "", fmt.Errorf("resolve requested path: %w", err)
+	}
+	if candidate != root && !strings.HasPrefix(candidate, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes repo root")
+	}
+	candidate, err = filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve requested path symlinks: %w", err)
 	}
 	if candidate != root && !strings.HasPrefix(candidate, root+string(filepath.Separator)) {
 		return "", fmt.Errorf("path escapes repo root")
