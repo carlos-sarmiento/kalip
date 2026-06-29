@@ -2,12 +2,16 @@
 
 Kalip is a small HTTP config rendering service.
 
-It maps the first URL path segment to a configured Git repository, clones that repository over SSH, maps the remaining URL path to a file in the checkout, and dispatches the file to a renderer plugin. The initial renderer set supports:
+It maps the first URL path segment to a configured Git repository, clones that
+repository over SSH, maps the remaining URL path to a file in the checkout, and
+dispatches the file to a renderer plugin. The initial renderer set supports:
 
-- `.jsonnet` — evaluates Jsonnet, injects optional decrypted SOPS data, and merges per-module sibling secrets when present.
+- `.jsonnet` — evaluates Jsonnet, injects optional decrypted SOPS data, and
+  merges per-module sibling secrets when present.
 - `.json` — returns the JSON file from the repository as-is.
 
-HTTPS termination is intentionally out of scope. Kalip only speaks HTTP and is expected to sit behind a reverse proxy.
+HTTPS termination is intentionally out of scope. Kalip only speaks HTTP and is
+expected to sit behind a reverse proxy.
 
 ## Request flow
 
@@ -25,7 +29,8 @@ GET /<repo-name>/path/in/repo/file.jsonnet
 
 ## Configuration
 
-Kalip is configured with a YAML file. The default path is `/etc/kalip/config.yaml`; override it with `-config /path/to/config.yaml`.
+Kalip is configured with a YAML file. The default path is
+`/etc/kalip/config.yaml`; override it with `-config /path/to/config.yaml`.
 
 The bearer token is the only environment-variable exception:
 
@@ -47,11 +52,15 @@ repositories:
 Fields:
 
 - `addr` — optional, default `:8080`.
-- `workDir` — optional, default `/tmp/kalip`. Repositories are checked out under `<workDir>/repos/<repo-name>`.
-- `vaultNames` — optional adjacent vault filenames. Defaults to the names shown above.
+- `workDir` — optional, default `/tmp/kalip`. Repositories are checked out
+  under `<workDir>/repos/<repo-name>`.
+- `vaultNames` — optional adjacent vault filenames. Defaults to the names shown
+  above.
 - `repositories` — required map from URL path segment to Git repository config.
   - `url` — required Git SSH URL.
-  - `ref` — optional branch, tag, or commit-ish to fetch and check out. If omitted, Kalip pulls the repository's default checked-out branch with `git pull --ff-only`.
+  - `ref` — optional branch, tag, or commit-ish to fetch and check out. If
+    omitted, Kalip pulls the repository's default checked-out branch with
+    `git pull --ff-only`.
 
 The runtime environment must also provide:
 
@@ -61,13 +70,18 @@ The runtime environment must also provide:
 - SSH configuration/private key able to read the configured repositories
 - whatever SOPS key material is required to decrypt the vaults
 
-The published container image includes `git`, `openssh-client`, `sops`, and `age`. Jsonnet evaluation is compiled into Kalip through the Go Jsonnet library, so the image does not need the `jsonnet` CLI.
+The published container image includes `git`, `openssh-client`, `sops`, and
+`age`. Jsonnet evaluation is compiled into Kalip through the Go Jsonnet library,
+so the image does not need the `jsonnet` CLI.
 
-The image defaults to running as UID/GID `65532`, but it is safe to override the runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so `workDir: /var/lib/kalip` works in orchestrators that assign random UIDs.
+The image defaults to running as UID/GID `10001`, but it is safe to override the
+runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so
+`workDir: /var/lib/kalip` works in orchestrators that assign random UIDs.
 
 ### SSH private key environment variable
 
-For SSH repository URLs, the container entrypoint can install a private key from `GIT_SSH_PRIVATE_KEY` at startup:
+For SSH repository URLs, the container entrypoint can install a private key from
+`GIT_SSH_PRIVATE_KEY` at startup:
 
 ```sh
 docker run \
@@ -82,17 +96,27 @@ When `GIT_SSH_PRIVATE_KEY` is set, the entrypoint writes it to:
 /var/lib/kalip/ssh/private_key
 ```
 
-The entrypoint also creates a runtime passwd/group identity for the actual container UID so OpenSSH works when the container runs as an arbitrary UID such as `10001`. The key file is created by that runtime user and set to mode `0600` so OpenSSH accepts it. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before starting Kalip.
+The entrypoint also creates a runtime passwd/group identity for the actual
+container UID so OpenSSH works when the container runs as an arbitrary UID such
+as `10001`. The key file is created by that runtime user and set to mode `0600`
+so OpenSSH accepts it. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before
+starting Kalip.
 
-If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses the written key, stores known hosts at:
+If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses
+the written key, stores known hosts at:
 
 ```text
 /var/lib/kalip/ssh/known_hosts
 ```
 
-and enables OpenSSH `StrictHostKeyChecking=accept-new`. That lets unattended deployments trust first-seen SSH hosts, while still failing if a previously recorded host key changes.
+and enables OpenSSH `StrictHostKeyChecking=accept-new`. That lets unattended
+deployments trust first-seen SSH hosts, while still failing if a previously
+recorded host key changes.
 
-If `GIT_SSH_COMMAND` is already set, the entrypoint only writes the private key and leaves the existing command unchanged. The key path can be overridden with `KALIP_SSH_PRIVATE_KEY_FILE`, and the known-hosts path can be overridden with `KALIP_SSH_KNOWN_HOSTS_FILE`.
+If `GIT_SSH_COMMAND` is already set, the entrypoint only writes the private key
+and leaves the existing command unchanged. The key path can be overridden with
+`KALIP_SSH_PRIVATE_KEY_FILE`, and the known-hosts path can be overridden with
+`KALIP_SSH_KNOWN_HOSTS_FILE`.
 
 ## URL mapping
 
@@ -104,13 +128,17 @@ repositories:
     url: ssh://git@example.com/org/configs.git
 ```
 
-A request to `/configs/env/prod/app.jsonnet` renders `env/prod/app.jsonnet` from the `configs` repository.
+A request to `/configs/env/prod/app.jsonnet` renders
+`env/prod/app.jsonnet` from the `configs` repository.
 
 ## Vault lookup
 
-Vaults and module secrets are optional. Missing files are not an error; missing vaults are passed to Jsonnet as empty objects, and modules without sibling secrets are loaded unchanged.
+Vaults and module secrets are optional. Missing files are not an error; missing
+vaults are passed to Jsonnet as empty objects, and modules without sibling
+secrets are loaded unchanged.
 
-For a request to `/configs/env/prod/app.jsonnet`, Kalip checks `env/prod` in the `configs` repository in this order:
+For a request to `/configs/env/prod/app.jsonnet`, Kalip checks `env/prod` in the
+`configs` repository in this order:
 
 1. file-specific vaults:
    - `app.sops.json`
@@ -127,9 +155,14 @@ When a vault exists, Kalip runs:
 sops --decrypt --output-type json <vault>
 ```
 
-The resulting JSON value is passed to Jsonnet as external code named `vault`. Renderers that do not need vault data, such as the JSON renderer, do not attempt decryption.
+The resulting JSON value is passed to Jsonnet as external code named `vault`.
+Renderers that do not need vault data, such as the JSON renderer, do not attempt
+decryption.
 
-Kalip does not manage SOPS keys. The Kalip process must run in an environment where `sops --decrypt` already works for the repository files. For example, when using SOPS with age, pass the age identity to Kalip with one of SOPS' normal mechanisms, such as:
+Kalip does not manage SOPS keys. The Kalip process must run in an environment
+where `sops --decrypt` already works for the repository files. For example, when
+using SOPS with age, pass the age identity to Kalip with one of SOPS' normal
+mechanisms, such as:
 
 ```sh
 export SOPS_AGE_KEY_FILE=/run/secrets/sops-age-key.txt
@@ -137,14 +170,28 @@ export SOPS_AGE_KEY_FILE=/run/secrets/sops-age-key.txt
 export SOPS_AGE_KEY='AGE-SECRET-KEY-...'
 ```
 
-Other SOPS backends, such as GPG, AWS KMS, GCP KMS, Azure Key Vault, or Vault, work the same way: configure SOPS credentials in the Kalip runtime environment, then Kalip invokes the local `sops` binary.
+Other SOPS backends, such as GPG, AWS KMS, GCP KMS, Azure Key Vault, or Vault,
+work the same way: configure SOPS credentials in the Kalip runtime environment,
+then Kalip invokes the local `sops` binary.
 
-For Jsonnet modules, Kalip also checks each loaded `.jsonnet` or `.libsonnet` file for a sibling secrets file:
+For Jsonnet modules, Kalip also checks each loaded `.jsonnet` or `.libsonnet`
+file for a sibling secrets file:
 
 1. `<filename>.secrets.sops.json`, such as `app.jsonnet.secrets.sops.json` or `shared.libsonnet.secrets.sops.json`
 2. `<stem>.secrets.sops.json`, such as `app.secrets.sops.json` or `shared.secrets.sops.json`
 
-Those module secrets are decrypted by Kalip and exposed inside that module as `kalip.secrets` only when a sibling secrets file exists. When a sibling secrets file exists and the module output is an object, Kalip recursively merges the secrets into the module output while preserving Jsonnet object fields and methods. Objects inside arrays are merged positionally, so the first object in the public array is merged with the first object in the secrets array, the second with the second, and so on. Modules without a sibling secrets file are loaded unchanged, which keeps existing object libraries compatible. Raw import forms (`importstr`/`importbin`) always return the original file bytes and do not expose decrypted module secrets. Non-object module outputs, such as functions, are returned unchanged. Symlinked secrets are ignored, and candidates are resolved inside the module's directory before decryption.
+Those module secrets are decrypted by Kalip and exposed inside that module as
+`kalip.secrets` only when a sibling secrets file exists. When a sibling secrets
+file exists and the module output is an object, Kalip recursively merges the
+secrets into the module output while preserving Jsonnet object fields and
+methods. Objects inside arrays are merged positionally, so the first object in
+the public array is merged with the first object in the secrets array, the
+second with the second, and so on. Modules without a sibling secrets file are
+loaded unchanged, which keeps existing object libraries compatible. Raw import
+forms (`importstr`/`importbin`) always return the original file bytes and do not
+expose decrypted module secrets. Non-object module outputs, such as functions,
+are returned unchanged. Symlinked secrets are ignored, and candidates are
+resolved inside the module's directory before decryption.
 
 ## Jsonnet usage
 
@@ -160,7 +207,8 @@ local vault = std.extVar('vault');
 }
 ```
 
-Per-module secrets can be kept next to the Jsonnet file and do not require Jsonnet to run SOPS:
+Per-module secrets can be kept next to the Jsonnet file and do not require
+Jsonnet to run SOPS:
 
 ```text
 env/prod/app.jsonnet
@@ -190,11 +238,14 @@ If `database.libsonnet.secrets.sops.json` decrypts to:
 }
 ```
 
-then importing `database.libsonnet` returns the public object with the decrypted password merged into `database`. The reserved `kalip.withSecrets(value)` helper is also available if a module needs to explicitly merge a nested object.
+then importing `database.libsonnet` returns the public object with the decrypted
+password merged into `database`. The reserved `kalip.withSecrets(value)` helper
+is also available if a module needs to explicitly merge a nested object.
 
 ### Creating encrypted secrets files
 
-Create encrypted SOPS files in the repository using normal SOPS tooling. One common age-based setup is:
+Create encrypted SOPS files in the repository using normal SOPS tooling. One
+common age-based setup is:
 
 ```yaml
 # .sops.yaml
@@ -224,13 +275,16 @@ sops --encrypt \
   /tmp/database.secrets.json
 ```
 
-Commit only the encrypted `*.secrets.sops.json` file, not the plaintext source. To verify what Kalip will see:
+Commit only the encrypted `*.secrets.sops.json` file, not the plaintext source.
+To verify what Kalip will see:
 
 ```sh
 sops --decrypt --output-type json env/prod/database.libsonnet.secrets.sops.json
 ```
 
-At runtime, make sure the same decryption material is available to Kalip, for example by mounting an age key file and setting `SOPS_AGE_KEY_FILE` in the service environment.
+At runtime, make sure the same decryption material is available to Kalip, for
+example by mounting an age key file and setting `SOPS_AGE_KEY_FILE` in the
+service environment.
 
 Request:
 
