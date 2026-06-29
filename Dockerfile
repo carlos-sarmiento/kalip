@@ -15,6 +15,8 @@ RUN apk add --no-cache ca-certificates git openssh-client sops age \
     && chmod 0755 /etc/kalip \
     && chmod 1777 /var/lib/kalip
 COPY --from=build /out/kalip /usr/local/bin/kalip
+COPY docker-entrypoint.sh /usr/local/bin/kalip-entrypoint
+RUN chmod 0755 /usr/local/bin/kalip-entrypoint
 USER 65532:65532
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/kalip"]
+ENTRYPOINT ["/usr/local/bin/kalip-entrypoint"]

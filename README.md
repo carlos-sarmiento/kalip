@@ -65,6 +65,33 @@ The published container image includes `git`, `openssh-client`, `sops`, and `age
 
 The image defaults to running as UID/GID `65532`, but it is safe to override the runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so `workDir: /var/lib/kalip` works in orchestrators that assign random UIDs.
 
+### SSH private key environment variable
+
+For SSH repository URLs, the container entrypoint can install a private key from `GIT_SSH_PRIVATE_KEY` at startup:
+
+```sh
+docker run \
+  -e KALIP_TOKEN=... \
+  -e GIT_SSH_PRIVATE_KEY="$(cat ./kalip_ssh_key)" \
+  kalip
+```
+
+When `GIT_SSH_PRIVATE_KEY` is set, the entrypoint writes it to:
+
+```text
+/var/lib/kalip/ssh/private_key
+```
+
+The file is created by the actual runtime user and set to mode `0600` so OpenSSH accepts it, even when the container runs with an arbitrary UID such as `10001`. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before starting Kalip.
+
+If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses the written key and stores known hosts at:
+
+```text
+/var/lib/kalip/ssh/known_hosts
+```
+
+If `GIT_SSH_COMMAND` is already set, the entrypoint only writes the private key and leaves the existing command unchanged. The key path can be overridden with `KALIP_SSH_PRIVATE_KEY_FILE`, and the known-hosts path can be overridden with `KALIP_SSH_KNOWN_HOSTS_FILE`.
+
 ## URL mapping
 
 Given this configuration:

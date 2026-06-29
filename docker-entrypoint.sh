@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+: "${KALIP_SSH_PRIVATE_KEY_FILE:=/var/lib/kalip/ssh/private_key}"
+: "${KALIP_SSH_KNOWN_HOSTS_FILE:=/var/lib/kalip/ssh/known_hosts}"
+
+if [ -n "${GIT_SSH_PRIVATE_KEY:-}" ]; then
+	ssh_dir=$(dirname "$KALIP_SSH_PRIVATE_KEY_FILE")
+	mkdir -p "$ssh_dir"
+	chmod 700 "$ssh_dir"
+	umask 077
+	printf '%s\n' "$GIT_SSH_PRIVATE_KEY" > "$KALIP_SSH_PRIVATE_KEY_FILE"
+	chmod 600 "$KALIP_SSH_PRIVATE_KEY_FILE"
+	unset GIT_SSH_PRIVATE_KEY
+	export KALIP_SSH_PRIVATE_KEY_FILE
+	export KALIP_SSH_KNOWN_HOSTS_FILE
+
+	if [ -z "${GIT_SSH_COMMAND:-}" ]; then
+		export GIT_SSH_COMMAND="ssh -i '$KALIP_SSH_PRIVATE_KEY_FILE' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='$KALIP_SSH_KNOWN_HOSTS_FILE'"
+	fi
+fi
+
+if [ "$#" -eq 0 ]; then
+	set -- /usr/local/bin/kalip
+elif [ "${1#-}" != "$1" ]; then
+	set -- /usr/local/bin/kalip "$@"
+fi
+
+exec "$@"
