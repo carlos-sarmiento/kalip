@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${PATH:-}" ]; then
+	export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fi
+
 : "${KALIP_SSH_PRIVATE_KEY_FILE:=/var/lib/kalip/ssh/private_key}"
 : "${KALIP_SSH_KNOWN_HOSTS_FILE:=/var/lib/kalip/ssh/known_hosts}"
 
