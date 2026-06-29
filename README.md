@@ -70,6 +70,8 @@ The runtime environment must also provide:
 
 The published container image includes `git`, `openssh-client`, `sops`, and `age`. Jsonnet evaluation is compiled into Kalip through the Go Jsonnet library, so the image does not need the `jsonnet` CLI.
 
+The image defaults to running as UID/GID `65532`, but it is safe to override the runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so `workDir: /var/lib/kalip` works in orchestrators that assign random UIDs.
+
 ## URL mapping
 
 Given this configuration:

@@ -12,7 +12,8 @@ RUN apk add --no-cache ca-certificates git openssh-client sops age \
     && addgroup -S -g 65532 kalip \
     && adduser -S -D -H -u 65532 -G kalip kalip \
     && mkdir -p /etc/kalip /var/lib/kalip \
-    && chown -R kalip:kalip /etc/kalip /var/lib/kalip
+    && chmod 0755 /etc/kalip \
+    && chmod 1777 /var/lib/kalip
 COPY --from=build /out/kalip /usr/local/bin/kalip
 USER 65532:65532
 EXPOSE 8080
