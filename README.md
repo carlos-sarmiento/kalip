@@ -84,11 +84,13 @@ When `GIT_SSH_PRIVATE_KEY` is set, the entrypoint writes it to:
 
 The file is created by the actual runtime user and set to mode `0600` so OpenSSH accepts it, even when the container runs with an arbitrary UID such as `10001`. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before starting Kalip.
 
-If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses the written key and stores known hosts at:
+If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses the written key, stores known hosts at:
 
 ```text
 /var/lib/kalip/ssh/known_hosts
 ```
+
+and enables OpenSSH `StrictHostKeyChecking=accept-new`. That lets unattended deployments trust first-seen SSH hosts, while still failing if a previously recorded host key changes.
 
 If `GIT_SSH_COMMAND` is already set, the entrypoint only writes the private key and leaves the existing command unchanged. The key path can be overridden with `KALIP_SSH_PRIVATE_KEY_FILE`, and the known-hosts path can be overridden with `KALIP_SSH_KNOWN_HOSTS_FILE`.
 
