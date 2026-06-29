@@ -36,13 +36,6 @@ Example `config.yaml`:
 ```yaml
 addr: ":8080"
 workDir: /var/lib/kalip
-vaultNames:
-  - vault.sops.json
-  - vault.sops.yaml
-  - vault.sops.yml
-  - secrets.sops.json
-  - secrets.sops.yaml
-  - secrets.sops.yml
 repositories:
   configs:
     url: ssh://git@example.com/org/configs.git
