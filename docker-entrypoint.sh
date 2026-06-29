@@ -5,6 +5,23 @@ if [ -z "${PATH:-}" ]; then
 	export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fi
 
+nss_wrapper=/usr/lib/libnss_wrapper.so
+if [ -r "$nss_wrapper" ]; then
+	: "${KALIP_NSS_WRAPPER_DIR:=/var/lib/kalip/nss_wrapper}"
+	uid=$(id -u)
+	gid=$(id -g)
+	mkdir -p "$KALIP_NSS_WRAPPER_DIR"
+	chmod 700 "$KALIP_NSS_WRAPPER_DIR"
+	printf 'kalip-runtime:x:%s:%s:Kalip runtime user:/var/lib/kalip:/sbin/nologin\n' "$uid" "$gid" > "$KALIP_NSS_WRAPPER_DIR/passwd"
+	printf 'kalip-runtime:x:%s:\n' "$gid" > "$KALIP_NSS_WRAPPER_DIR/group"
+	export NSS_WRAPPER_PASSWD="$KALIP_NSS_WRAPPER_DIR/passwd"
+	export NSS_WRAPPER_GROUP="$KALIP_NSS_WRAPPER_DIR/group"
+	case ":${LD_PRELOAD:-}:" in
+		*":$nss_wrapper:"*) ;;
+		*) export LD_PRELOAD="$nss_wrapper${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+	esac
+fi
+
 : "${KALIP_SSH_PRIVATE_KEY_FILE:=/var/lib/kalip/ssh/private_key}"
 : "${KALIP_SSH_KNOWN_HOSTS_FILE:=/var/lib/kalip/ssh/known_hosts}"
 

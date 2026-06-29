@@ -82,7 +82,7 @@ When `GIT_SSH_PRIVATE_KEY` is set, the entrypoint writes it to:
 /var/lib/kalip/ssh/private_key
 ```
 
-The file is created by the actual runtime user and set to mode `0600` so OpenSSH accepts it, even when the container runs with an arbitrary UID such as `10001`. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before starting Kalip.
+The entrypoint also creates a runtime passwd/group identity for the actual container UID so OpenSSH works when the container runs as an arbitrary UID such as `10001`. The key file is created by that runtime user and set to mode `0600` so OpenSSH accepts it. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before starting Kalip.
 
 If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses the written key, stores known hosts at:
 
