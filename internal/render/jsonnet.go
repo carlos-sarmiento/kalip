@@ -382,11 +382,10 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 // regular, non-symlink file the path names — a final path component swapped
 // for a symlink after resolution is rejected rather than followed.
 //
-// go.mod pins Go 1.23, so os.Root / os.OpenInRoot (Go 1.24+) are unavailable;
-// intermediate directory components can still in principle be re-pointed
-// between resolution and open. That residual gap is accepted because the repo
-// checkout is not expected to be concurrently mutated during a render
-// (per-repo sync is serialized elsewhere).
+// The final path component is guarded here. Intermediate directory components
+// can still in principle be re-pointed between resolution and open, but the
+// checkout is not expected to be concurrently mutated during a render (per-repo
+// sync is serialized elsewhere).
 func readImportFile(path string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {

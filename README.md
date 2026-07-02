@@ -52,8 +52,8 @@ repositories:
 Fields:
 
 - `addr` — optional, default `:8080`.
-- `workDir` — optional, default `/tmp/kalip` in the code. Repositories are checked out
-  under `<workDir>/repos/<repo-name>`. **When using the container image,**
+- `workDir` — optional, default `/tmp/kalip` in the code. Repositories are
+  checked out under `<workDir>/repos/<repo-name>`. **When using the container image,**
   **explicitly set `workDir: /var/lib/kalip` in your config** — the image prepares
   `/var/lib/kalip` with appropriate permissions; relying on the code default
   `/tmp/kalip` bypasses that.
@@ -96,7 +96,8 @@ runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so
 
 ### SSH authentication
 
-For SSH repository URLs, the container entrypoint can provision authentication in two ways.
+For SSH repository URLs, the container entrypoint can provision authentication
+in two ways.
 
 #### File-mounted SSH key (recommended)
 
