@@ -917,32 +917,6 @@ func TestJsonnetStringUnescape(t *testing.T) {
 	}
 }
 
-func TestInsideRoot(t *testing.T) {
-	sep := string(filepath.Separator)
-	root := filepath.Join(sep+"srv", "repo")
-	tests := []struct {
-		name      string
-		candidate string
-		want      bool
-	}{
-		{name: "root itself", candidate: root, want: true},
-		{name: "direct child", candidate: filepath.Join(root, "file.jsonnet"), want: true},
-		{name: "nested child", candidate: filepath.Join(root, "a", "b", "c"), want: true},
-		{name: "parent", candidate: filepath.Join(sep+"srv", ""), want: false},
-		{name: "sibling", candidate: filepath.Join(sep+"srv", "other"), want: false},
-		{name: "sibling sharing prefix", candidate: root + "-evil", want: false},
-		{name: "sibling sharing prefix with child", candidate: filepath.Join(root+"-evil", "x"), want: false},
-		{name: "outside entirely", candidate: filepath.Join(sep+"etc", "passwd"), want: false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := insideRoot(root, tc.candidate); got != tc.want {
-				t.Fatalf("insideRoot(%q, %q) = %v, want %v", root, tc.candidate, got, tc.want)
-			}
-		})
-	}
-}
-
 type fakeModuleSecrets map[string]any
 
 func (f fakeModuleSecrets) LoadModuleSecrets(_ context.Context, path string) (any, string, error) {

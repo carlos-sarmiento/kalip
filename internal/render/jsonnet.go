@@ -20,6 +20,8 @@ import (
 	jsonnet "github.com/google/go-jsonnet"
 	"github.com/google/go-jsonnet/ast"
 	"github.com/google/go-jsonnet/formatter"
+
+	"github.com/carlos-sarmiento/kalip/internal/pathsafe"
 )
 
 // jsonnetMaxStack bounds recursion depth in the Jsonnet VM. It matches
@@ -331,7 +333,7 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 	if err != nil {
 		return jsonnet.Contents{}, "", fmt.Errorf("resolve jsonnet import: %w", err)
 	}
-	if !insideRoot(i.root, absCandidate) {
+	if !pathsafe.Within(i.root, absCandidate) {
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", candidate)
 	}
 
@@ -339,7 +341,7 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 	if err != nil {
 		return jsonnet.Contents{}, "", err
 	}
-	if !insideRoot(i.root, realCandidate) {
+	if !pathsafe.Within(i.root, realCandidate) {
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", candidate)
 	}
 
@@ -672,21 +674,6 @@ kalip.withSecrets(
 func isJsonnetModule(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".jsonnet" || ext == ".libsonnet"
-}
-
-// insideRoot reports whether candidate is root itself or a path beneath it.
-// Both arguments must be absolute, cleaned paths. filepath.Rel compares path
-// components rather than raw bytes, so sibling directories sharing a prefix
-// ("/repo" vs "/repo-evil") are handled correctly.
-func insideRoot(root, candidate string) bool {
-	rel, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func errorsIsNotExist(err error) bool {
