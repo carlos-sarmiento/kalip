@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/carlos-sarmiento/kalip/internal/pathsafe"
 )
 
 type Loader interface {
@@ -118,7 +120,7 @@ func findVaultCandidate(dir string, candidates []string) (string, bool, error) {
 		if err != nil {
 			return "", false, fmt.Errorf("resolve vault candidate %s: %w", candidate, err)
 		}
-		if !isWithin(candidate, dir) {
+		if !pathsafe.Within(dir, candidate) {
 			continue
 		}
 
@@ -131,7 +133,7 @@ func findVaultCandidate(dir string, candidates []string) (string, bool, error) {
 			if err != nil {
 				return "", false, fmt.Errorf("resolve vault candidate symlinks %s: %w", candidate, err)
 			}
-			if !isWithin(resolved, dir) {
+			if !pathsafe.Within(dir, resolved) {
 				continue
 			}
 			return candidate, true, nil
@@ -157,8 +159,4 @@ func validateVaultName(name string) error {
 		}
 	}
 	return nil
-}
-
-func isWithin(path, root string) bool {
-	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
 }

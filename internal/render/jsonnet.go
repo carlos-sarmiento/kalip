@@ -17,6 +17,8 @@ import (
 	jsonnet "github.com/google/go-jsonnet"
 	"github.com/google/go-jsonnet/ast"
 	"github.com/google/go-jsonnet/formatter"
+
+	"github.com/carlos-sarmiento/kalip/internal/pathsafe"
 )
 
 type JsonnetRenderer struct{}
@@ -173,7 +175,7 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 	if err != nil {
 		return jsonnet.Contents{}, "", fmt.Errorf("resolve jsonnet import: %w", err)
 	}
-	if !insideRoot(i.root, absCandidate) {
+	if !pathsafe.Within(i.root, absCandidate) {
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", candidate)
 	}
 
@@ -181,7 +183,7 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 	if err != nil {
 		return jsonnet.Contents{}, "", err
 	}
-	if !insideRoot(i.root, realCandidate) {
+	if !pathsafe.Within(i.root, realCandidate) {
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", candidate)
 	}
 
@@ -456,10 +458,6 @@ kalip.withSecrets(
 func isJsonnetModule(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return ext == ".jsonnet" || ext == ".libsonnet"
-}
-
-func insideRoot(root, candidate string) bool {
-	return candidate == root || strings.HasPrefix(candidate, root+string(filepath.Separator))
 }
 
 func errorsIsNotExist(err error) bool {

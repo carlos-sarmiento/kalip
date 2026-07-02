@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlos-sarmiento/kalip/internal/pathsafe"
 	"github.com/carlos-sarmiento/kalip/internal/render"
 	"github.com/carlos-sarmiento/kalip/internal/repo"
 	"github.com/carlos-sarmiento/kalip/internal/vault"
@@ -195,14 +196,14 @@ func resolveRepoPath(repoRoot, relPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve requested path: %w", err)
 	}
-	if candidate != root && !strings.HasPrefix(candidate, root+string(filepath.Separator)) {
+	if !pathsafe.Within(root, candidate) {
 		return "", fmt.Errorf("path escapes repo root")
 	}
 	candidate, err = filepath.EvalSymlinks(candidate)
 	if err != nil {
 		return "", fmt.Errorf("resolve requested path symlinks: %w", err)
 	}
-	if candidate != root && !strings.HasPrefix(candidate, root+string(filepath.Separator)) {
+	if !pathsafe.Within(root, candidate) {
 		return "", fmt.Errorf("path escapes repo root")
 	}
 	return candidate, nil
