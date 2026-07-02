@@ -37,6 +37,13 @@ if [ -n "${GIT_SSH_PRIVATE_KEY:-}" ]; then
 	export KALIP_SSH_KNOWN_HOSTS_FILE
 
 	if [ -z "${GIT_SSH_COMMAND:-}" ]; then
+		# GIT_SSH_COMMAND is re-parsed by git using a shell-like tokenizer.
+		# Single-quoted expansions work for the default paths (no spaces, no
+		# metacharacters). If KALIP_SSH_PRIVATE_KEY_FILE or KALIP_SSH_KNOWN_HOSTS_FILE
+		# are overridden with paths containing single quotes or shell metacharacters
+		# (e.g. $, `, \, '), the constructed command will break or misbehave.
+		# REQUIREMENT: override paths must be shell-safe (no single quotes,
+		# no whitespace, no metacharacters). Validate before overriding.
 		export GIT_SSH_COMMAND="ssh -i '$KALIP_SSH_PRIVATE_KEY_FILE' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile='$KALIP_SSH_KNOWN_HOSTS_FILE'"
 	fi
 fi

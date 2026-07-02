@@ -1,6 +1,20 @@
-.git
-kalip
-bin
-dist
-.coverage
-.env
+# Allowlist approach — exclude everything, then un-ignore only what the
+# build stage genuinely needs (go.mod, go.sum, cmd/, internal/).
+# This prevents accidental inclusion of secrets or large non-build files in the
+# Docker build context even if they exist in the working directory.
+*
+
+# Build inputs needed by the Dockerfile
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!docker-entrypoint.sh
+
+# Explicit denies (belt-and-suspenders; the leading * above already blocks these,
+# but naming them documents the intent).
+# config.yaml           -- operator config may contain real credentials
+# *.sops.*              -- SOPS-encrypted files
+# *.pem / id_* / *.key -- SSH/TLS private keys
