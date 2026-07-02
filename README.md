@@ -52,15 +52,31 @@ repositories:
 Fields:
 
 - `addr` — optional, default `:8080`.
-- `workDir` — optional, default `/tmp/kalip`. Repositories are checked out
-  under `<workDir>/repos/<repo-name>`.
-- `vaultNames` — optional adjacent vault filenames. Defaults to the names shown
-  above.
+- `workDir` — optional, default `/tmp/kalip` in the code. Repositories are checked out
+  under `<workDir>/repos/<repo-name>`. **When using the container image,**
+  **explicitly set `workDir: /var/lib/kalip` in your config** — the image prepares
+  `/var/lib/kalip` with appropriate permissions; relying on the code default
+  `/tmp/kalip` bypasses that.
+- `vaultNames` — optional adjacent vault filenames. Defaults to:
+  `vault.sops.json`, `vault.sops.yaml`, `vault.sops.yml`, `secrets.sops.json`,
+  `secrets.sops.yaml`, `secrets.sops.yml` (see `config.example.yaml`).
 - `repositories` — required map from URL path segment to Git repository config.
-  - `url` — required Git SSH URL.
-  - `ref` — optional branch, tag, or commit-ish to fetch and check out. If
-    omitted, Kalip pulls the repository's default checked-out branch with
-    `git pull --ff-only`.
+  - `url` — required Git remote URL. Validated at config load: allowed forms
+    are `ssh://`, `https://`, `git://`, and the scp-like shorthand
+    `user@host:path`; the `ext::` transport, `file://` URLs, and bare local
+    paths are rejected.
+  - `ref` — optional branch, tag, or commit-ish to fetch and check out.
+    Validated at config load as a conservative refname: no leading `-`, no
+    whitespace or control characters, no `..`, and none of the characters git
+    forbids in refnames.
+
+On each request, Kalip syncs the checkout deterministically. With a `ref`
+configured, it runs `git fetch origin -- <ref>` followed by
+`git reset --hard FETCH_HEAD`. With no `ref`, it fetches and hard-resets to the
+remote's default branch (`origin/<default>`). Any local modifications to the
+checkout are discarded on every sync; force-pushed upstreams and switching a
+repository between `ref` and no-`ref` recover automatically. A missing,
+partial, or corrupt checkout is detected and re-cloned without operator action.
 
 The runtime environment must also provide:
 
@@ -78,10 +94,37 @@ The image defaults to running as UID/GID `10001`, but it is safe to override the
 runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so
 `workDir: /var/lib/kalip` works in orchestrators that assign random UIDs.
 
-### SSH private key environment variable
+### SSH authentication
 
-For SSH repository URLs, the container entrypoint can install a private key from
-`GIT_SSH_PRIVATE_KEY` at startup:
+For SSH repository URLs, the container entrypoint can provision authentication in two ways.
+
+#### File-mounted SSH key (recommended)
+
+Mount the private key as a file and point Kalip to it:
+
+```sh
+docker run \
+  -e KALIP_TOKEN=... \
+  -v /path/to/kalip_ssh_key:/run/secrets/ssh_key:ro \
+  -e KALIP_SSH_PRIVATE_KEY_FILE=/run/secrets/ssh_key \
+  kalip
+```
+
+The entrypoint creates a runtime passwd/group identity so OpenSSH works when
+the container runs as an arbitrary UID (such as `10001`). The key file must be
+readable by that UID and mode `0600` or better.
+
+If `GIT_SSH_COMMAND` is not already set, the entrypoint exports a default one
+that uses the key, stores known hosts at `/var/lib/kalip/ssh/known_hosts`
+(or the path specified by `KALIP_SSH_KNOWN_HOSTS_FILE`), and enables
+`StrictHostKeyChecking=accept-new`.
+
+If `GIT_SSH_COMMAND` is already set, the entrypoint skips command generation
+and uses your existing command unchanged.
+
+#### Environment variable SSH key (fallback; not recommended)
+
+Alternatively, pass the key via `GIT_SSH_PRIVATE_KEY`:
 
 ```sh
 docker run \
@@ -90,33 +133,38 @@ docker run \
   kalip
 ```
 
-When `GIT_SSH_PRIVATE_KEY` is set, the entrypoint writes it to:
+**Warning:** This approach leaks the key into shell history (`$(cat ...)`) and
+into the orchestrator's inspect output (`docker inspect`, `kubectl describe pod`).
+The entrypoint does unset `GIT_SSH_PRIVATE_KEY` before starting Kalip, but the
+key remains visible to privileged processes until that unset. The file-mount
+approach is preferred.
 
-```text
-/var/lib/kalip/ssh/private_key
+When `GIT_SSH_PRIVATE_KEY` is set, the entrypoint writes it to
+`/var/lib/kalip/ssh/private_key` (or the path specified by
+`KALIP_SSH_PRIVATE_KEY_FILE`), sets mode `0600`, and unsets the env var.
+
+#### Host key verification
+
+The default `StrictHostKeyChecking=accept-new` is **trust-on-first-use (TOFU),**
+not pinned verification. The first connection to each Git host is trusted without
+verification and cached in `known_hosts`; subsequent mismatches fail.
+
+For high-assurance environments, pre-seed and pin host keys:
+
+```sh
+# On a secure machine, collect the host keys:
+ssh-keyscan -t rsa git.example.com > /tmp/known_hosts
+
+# Mount the trusted hosts file and override the SSH command:
+docker run \
+  -e KALIP_TOKEN=... \
+  -v /tmp/known_hosts:/run/secrets/ssh_known_hosts:ro \
+  -e GIT_SSH_COMMAND="ssh -i /run/secrets/ssh_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/run/secrets/ssh_known_hosts" \
+  kalip
 ```
 
-The entrypoint also creates a runtime passwd/group identity for the actual
-container UID so OpenSSH works when the container runs as an arbitrary UID such
-as `10001`. The key file is created by that runtime user and set to mode `0600`
-so OpenSSH accepts it. The entrypoint then unsets `GIT_SSH_PRIVATE_KEY` before
-starting Kalip.
-
-If `GIT_SSH_COMMAND` is not already set, the entrypoint exports one that uses
-the written key, stores known hosts at:
-
-```text
-/var/lib/kalip/ssh/known_hosts
-```
-
-and enables OpenSSH `StrictHostKeyChecking=accept-new`. That lets unattended
-deployments trust first-seen SSH hosts, while still failing if a previously
-recorded host key changes.
-
-If `GIT_SSH_COMMAND` is already set, the entrypoint only writes the private key
-and leaves the existing command unchanged. The key path can be overridden with
-`KALIP_SSH_PRIVATE_KEY_FILE`, and the known-hosts path can be overridden with
-`KALIP_SSH_KNOWN_HOSTS_FILE`.
+This ensures that only pre-approved host keys are accepted and any key mismatch
+is treated as a fatal error.
 
 ## URL mapping
 

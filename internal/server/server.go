@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -43,19 +44,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.logger.Info("request complete", "method", r.Method, "path", r.URL.Path, "status", status, "duration", time.Since(start))
 	}()
 
-	if r.URL.Path == "/-/healthz" {
-		w.WriteHeader(http.StatusNoContent)
-		status = http.StatusNoContent
-		return
-	}
-
+	// Method check is now above the healthz branch so POST/PUT to /-/healthz
+	// correctly returns 405 instead of 204.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		status = http.StatusMethodNotAllowed
 		http.Error(w, "method not allowed", status)
 		return
 	}
 
+	if r.URL.Path == "/-/healthz" {
+		w.WriteHeader(http.StatusNoContent)
+		status = http.StatusNoContent
+		return
+	}
+
 	if !s.authorized(r) {
+		// Emit a distinct Warn-level log on auth failure including the
+		// client remote address. The provided token is never logged.
+		s.logger.Warn("auth failed", "remote_addr", r.RemoteAddr, "method", r.Method, "path", r.URL.Path)
 		status = http.StatusUnauthorized
 		http.Error(w, "unauthorized", status)
 		return
@@ -94,13 +100,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	absPath, err := resolveRepoPath(repoRoot, relPath)
 	if err != nil {
+		// Normalize ALL path-resolution failures (escape, symlink escape,
+		// missing intermediate, bad encoding) to a generic 404 with a fixed
+		// message; log the detailed reason server-side only.
 		if errors.Is(err, os.ErrNotExist) {
 			status = http.StatusNotFound
 			http.Error(w, "not found", status)
 			return
 		}
-		status = http.StatusBadRequest
-		http.Error(w, err.Error(), status)
+		s.logger.Info("path resolution failed", "repo", repoName, "path", relPath, "error", err)
+		status = http.StatusNotFound
+		http.Error(w, "not found", status)
 		return
 	}
 	if _, err := os.Stat(absPath); err != nil {
@@ -141,7 +151,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Use repoName (the matched config/store key) for X-Kalip-Repo.
+	// repoName is the exact key that Sync() looked up in the stores map, so it
+	// is already equal to the configured key — not raw request text that could
+	// diverge if validation were ever relaxed.
+	// Set X-Content-Type-Options: nosniff to prevent browsers from
+	// sniffing the content type.
 	w.Header().Set("Content-Type", resp.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Kalip-Repo", repoName)
 	w.Header().Set("X-Kalip-Renderer", renderer.Name())
 	if r.Method != http.MethodHead {
@@ -149,6 +166,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// authorized checks the Bearer token using constant-time comparison of SHA-256
+// digests so that neither token length nor byte values leak via timing.
+//
+// Both the provided and configured tokens are hashed with SHA-256 before
+// comparison, ensuring ConstantTimeCompare operates on fixed-size 32-byte
+// digests and neither the length nor the raw value of the configured secret
+// leaks via timing.
 func (s *Server) authorized(r *http.Request) bool {
 	header := r.Header.Get("Authorization")
 	const prefix = "Bearer "
@@ -159,7 +183,9 @@ func (s *Server) authorized(r *http.Request) bool {
 	if provided == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.Token)) == 1
+	providedHash := sha256.Sum256([]byte(provided))
+	configuredHash := sha256.Sum256([]byte(s.cfg.Token))
+	return subtle.ConstantTimeCompare(providedHash[:], configuredHash[:]) == 1
 }
 
 func cleanRequestPath(u *url.URL) (string, string, error) {

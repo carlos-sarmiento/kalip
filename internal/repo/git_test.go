@@ -1,15 +1,37 @@
 package repo
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
+
+// newTestStore builds a GitStore that discards logs and relaxes the file
+// protocol guard so tests can clone from a local repository on disk. The
+// ext-transport guard remains active.
+func newTestStore(cfg Config) *GitStore {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := NewGitStore(cfg, logger)
+	s.allowFileProtocol = true
+	return s
+}
+
+// newLoggingStore builds a test store whose logs are captured into buf so tests
+// can assert on log content (e.g. credential redaction).
+func newLoggingStore(cfg Config, buf *bytes.Buffer) *GitStore {
+	logger := slog.New(slog.NewTextHandler(buf, nil))
+	s := NewGitStore(cfg, logger)
+	s.allowFileProtocol = true
+	return s
+}
 
 func TestGitStoreUpdatesOriginWhenURLChanges(t *testing.T) {
 	requireGit(t)
@@ -19,13 +41,12 @@ func TestGitStoreUpdatesOriginWhenURLChanges(t *testing.T) {
 	originOne := createGitRepo(t, "one")
 	originTwo := cloneAndCommit(t, originOne, "two")
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	storeOne := NewGitStore(Config{Name: "configs", URL: originOne, WorkDir: workDir}, logger)
+	storeOne := newTestStore(Config{Name: "configs", URL: originOne, WorkDir: workDir})
 	if _, err := storeOne.Sync(ctx); err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
 
-	storeTwo := NewGitStore(Config{Name: "configs", URL: originTwo, WorkDir: workDir}, logger)
+	storeTwo := newTestStore(Config{Name: "configs", URL: originTwo, WorkDir: workDir})
 	root, err := storeTwo.Sync(ctx)
 	if err != nil {
 		t.Fatalf("sync after url change: %v", err)
@@ -34,6 +55,278 @@ func TestGitStoreUpdatesOriginWhenURLChanges(t *testing.T) {
 	remoteURL := strings.TrimSpace(gitOutput(t, root, "remote", "get-url", "origin"))
 	if remoteURL != originTwo {
 		t.Fatalf("origin url = %q, want %q", remoteURL, originTwo)
+	}
+}
+
+// TestGitStoreRefSync exercises the Ref != "" branch: fetch the ref and
+// reset --hard to it. It verifies the checkout ends up at the ref's content.
+func TestGitStoreRefSync(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "on-main")
+	// Create a second branch "feature" with distinct content.
+	gitRun(t, origin, "checkout", "-b", "feature")
+	if err := os.WriteFile(filepath.Join(origin, "config.json"), []byte(`{"value":"feature"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, origin, "add", "config.json")
+	gitRun(t, origin, "commit", "-m", "feature")
+	gitRun(t, origin, "checkout", "main")
+
+	store := newTestStore(Config{Name: "configs", URL: origin, Ref: "feature", WorkDir: workDir})
+	root, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("ref sync: %v", err)
+	}
+	body, err := os.ReadFile(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "feature") {
+		t.Fatalf("config.json = %s, want feature content", body)
+	}
+}
+
+// TestGitStoreRefToNoRefTransition checks that a repo synced to a pinned ref
+// (leaving a detached HEAD) must be able to switch back to no-ref and sync to
+// the remote default branch without wedging.
+func TestGitStoreRefToNoRefTransition(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "main-content")
+	gitRun(t, origin, "checkout", "-b", "feature")
+	if err := os.WriteFile(filepath.Join(origin, "config.json"), []byte(`{"value":"feature"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, origin, "add", "config.json")
+	gitRun(t, origin, "commit", "-m", "feature")
+	gitRun(t, origin, "checkout", "main")
+
+	// First sync pinned to feature -> detached HEAD.
+	refStore := newTestStore(Config{Name: "configs", URL: origin, Ref: "feature", WorkDir: workDir})
+	if _, err := refStore.Sync(ctx); err != nil {
+		t.Fatalf("ref sync: %v", err)
+	}
+
+	// Now the operator removes the ref: sync must recover to default branch.
+	noRefStore := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+	root, err := noRefStore.Sync(ctx)
+	if err != nil {
+		t.Fatalf("no-ref sync after ref sync: %v", err)
+	}
+	body, err := os.ReadFile(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "main-content") {
+		t.Fatalf("config.json = %s, want main-content (default branch)", body)
+	}
+}
+
+// TestGitStoreRecoversFromPartialCheckout checks that a non-empty, non-git
+// directory at the checkout root (interrupted clone) must be removed and
+// re-cloned instead of wedging.
+func TestGitStoreRecoversFromPartialCheckout(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "recovered")
+
+	root := filepath.Join(workDir, "repos", "configs")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a partial clone: files present but no valid .git.
+	if err := os.WriteFile(filepath.Join(root, "leftover"), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+	got, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync into partial checkout: %v", err)
+	}
+	if !store.isHealthyWorkTree(ctx, got) {
+		t.Fatalf("checkout not healthy after recovery")
+	}
+	if _, err := os.Stat(filepath.Join(got, "config.json")); err != nil {
+		t.Fatalf("expected re-cloned config.json: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(got, "leftover")); !os.IsNotExist(err) {
+		t.Fatalf("leftover junk should have been removed")
+	}
+}
+
+// TestGitStoreRecoversFromCorruptGit checks that a directory with a corrupt
+// .git must be detected via rev-parse and re-cloned.
+func TestGitStoreRecoversFromCorruptGit(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "corrupt-recovered")
+
+	// First, do a healthy sync.
+	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+	root, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	// Corrupt the checkout: make .git a bogus file.
+	if err := os.RemoveAll(filepath.Join(root, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".git"), []byte("not a git dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync into corrupt checkout: %v", err)
+	}
+	if !store.isHealthyWorkTree(ctx, got) {
+		t.Fatalf("checkout not healthy after corrupt recovery")
+	}
+}
+
+// TestGitStoreRecoversFromMissingOrigin checks that an existing healthy
+// checkout that lacks an origin remote must have it added rather than failing.
+func TestGitStoreRecoversFromMissingOrigin(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "origin-added")
+
+	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+	root, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+	// Remove the origin remote to simulate a checkout without one.
+	gitRun(t, root, "remote", "remove", "origin")
+
+	got, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync with missing origin: %v", err)
+	}
+	remoteURL := strings.TrimSpace(gitOutput(t, got, "config", "--get", "remote.origin.url"))
+	if remoteURL != origin {
+		t.Fatalf("origin url = %q, want %q", remoteURL, origin)
+	}
+}
+
+// TestGitStoreRedactsCredentialsInLogs checks that a credentialed https URL
+// must not appear verbatim in logs; only scheme+host+path is logged.
+func TestGitStoreRedactsCredentialsInLogs(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "redact")
+
+	// First sync with the real origin so a checkout exists.
+	first := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+	if _, err := first.Sync(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	// Now change the configured URL to a credentialed https URL. This triggers
+	// ensureOrigin's "updated git origin" log with old/new URLs. The fetch will
+	// fail (host is fake), but we only care that the token is not logged.
+	var buf bytes.Buffer
+	tokenURL := "https://user:supersecrettoken@example.invalid/org/repo.git"
+	store := newLoggingStore(Config{Name: "configs", URL: tokenURL, WorkDir: workDir}, &buf)
+	_, _ = store.Sync(ctx) // expected to fail at fetch; ignore error
+
+	logs := buf.String()
+	if strings.Contains(logs, "supersecrettoken") {
+		t.Fatalf("credential token leaked into logs:\n%s", logs)
+	}
+	if strings.Contains(logs, "user:") {
+		t.Fatalf("userinfo leaked into logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "example.invalid") {
+		t.Fatalf("expected redacted host in logs, got:\n%s", logs)
+	}
+}
+
+// TestGitStoreRedactsCredentialsInError checks that the returned error must
+// be stable and must not embed raw git output or a credentialed URL.
+func TestGitStoreRedactsCredentialsInError(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	tokenURL := "https://user:supersecrettoken@example.invalid/org/repo.git"
+	store := newTestStore(Config{Name: "configs", URL: tokenURL, WorkDir: workDir})
+	_, err := store.Sync(ctx)
+	if err == nil {
+		t.Fatal("expected clone to fail against fake host")
+	}
+	if strings.Contains(err.Error(), "supersecrettoken") {
+		t.Fatalf("credential leaked into error: %v", err)
+	}
+}
+
+func TestManagerSyncUnknownRepository(t *testing.T) {
+	m := NewManager(map[string]*GitStore{})
+	_, err := m.Sync(context.Background(), "missing")
+	if err == nil {
+		t.Fatal("expected error for unknown repository")
+	}
+	var unknown ErrUnknownRepository
+	if !errors.As(err, &unknown) {
+		t.Fatalf("error = %v, want ErrUnknownRepository", err)
+	}
+	if unknown.Name() != "missing" {
+		t.Fatalf("Name() = %q, want missing", unknown.Name())
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	cases := map[string]string{
+		"https://user:token@example.com/org/repo.git": "https://example.com/org/repo.git",
+		"ssh://git@example.com/org/repo.git":          "ssh://example.com/org/repo.git",
+		"git@github.com:org/repo.git":                 "github.com:org/repo.git",
+		"":                                            "",
+	}
+	for in, want := range cases {
+		if got := redactURL(in); got != want {
+			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestGitStoreConcurrentSync exercises the per-repo mutex: concurrent Sync calls
+// on the same store must serialize without corrupting the checkout.
+func TestGitStoreConcurrentSync(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "concurrent")
+	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = store.Sync(ctx)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent sync %d: %v", i, err)
+		}
 	}
 }
 
