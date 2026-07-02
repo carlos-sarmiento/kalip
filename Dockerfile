@@ -3,11 +3,12 @@
 # Base images pinned by digest for reproducible builds.
 # Refresh digests deliberately when updating base images.
 # Resolved 2026-07-02 via Docker Hub registry API (docker-content-digest header).
+# (golang bumped to 1.24-alpine because go.mod requires go >= 1.24.0.)
 #
-# golang:1.23-alpine  -> sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f
+# golang:1.24-alpine  -> sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
 # alpine:3.21         -> sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
 
-FROM golang:1.23-alpine@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f AS build
+FROM golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191 AS build
 WORKDIR /src
 # Copy go.sum explicitly (no glob) so a missing checksum file fails the build.
 COPY go.mod go.sum ./
