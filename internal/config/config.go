@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,29 @@ const (
 	DefaultPath    = "/etc/kalip/config.yaml"
 	defaultAddr    = ":8080"
 	defaultWorkDir = "/tmp/kalip"
+
+	// maxRepoNameLength bounds a repository name. The name is used verbatim as
+	// a single on-disk directory component under "<workDir>/repos/<name>", so it
+	// must stay within a filesystem path-component limit (255 on common Linux
+	// filesystems). See the name-is-a-directory-component contract on
+	// RepositoryConfig.
+	maxRepoNameLength = 255
+)
+
+// Sentinel errors so callers and tests can assert on validation failures
+// rather than matching error substrings. Errors returned by Validate wrap the
+// relevant sentinel with %w and can be matched with errors.Is.
+var (
+	// ErrRepoName is returned when a repository name is empty, too long, or
+	// contains characters outside the allowed pattern.
+	ErrRepoName = errors.New("invalid repository name")
+	// ErrRepoURL is returned when a repository URL is missing, unparseable, or
+	// uses a disallowed scheme/transport (e.g. ext::, file://, or a bare local
+	// path).
+	ErrRepoURL = errors.New("invalid repository url")
+	// ErrRepoRef is returned when a repository ref is not a well-formed,
+	// conservative refname (e.g. it has a leading dash, whitespace, or "..").
+	ErrRepoRef = errors.New("invalid repository ref")
 )
 
 var (
@@ -27,6 +51,22 @@ var (
 		"secrets.sops.yml",
 	}
 	repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+	// allowedURLSchemes is the set of Git transports Kalip is willing to hand to
+	// `git clone`. Notably excludes ext:: (arbitrary command execution) and
+	// file:// / bare local paths (local-repo disclosure). See ValidateGitURL.
+	allowedURLSchemes = map[string]struct{}{
+		"ssh":   {},
+		"https": {},
+		"git":   {},
+	}
+
+	// scpLikePattern matches the scp-like SSH shorthand `[user@]host:path` that
+	// git accepts as a remote (e.g. git@github.com:org/repo.git). It requires a
+	// host, a colon, and a non-empty path, and forbids a leading slash on the
+	// host part (which would make it a bare local path like "/etc:foo") and any
+	// leading dash on the whole string (argument injection).
+	scpLikePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9._-]+)?:.+$`)
 )
 
 type Config struct {
@@ -37,6 +77,13 @@ type Config struct {
 	Repositories map[string]RepositoryConfig `yaml:"repositories"`
 }
 
+// RepositoryConfig describes a single mapped Git repository.
+//
+// The map key that selects a RepositoryConfig (the repository name) is used
+// verbatim as a single on-disk directory component under
+// "<workDir>/repos/<name>". It is validated to contain no path separators, no
+// leading dot, and to stay within maxRepoNameLength so it can never traverse
+// outside the repos directory or overflow a filesystem path component.
 type RepositoryConfig struct {
 	URL string `yaml:"url"`
 	Ref string `yaml:"ref"`
@@ -115,15 +162,143 @@ func (cfg Config) Validate() error {
 		errs = append(errs, errors.New("at least one repository is required"))
 	}
 	for name, repo := range cfg.Repositories {
-		if !repoNamePattern.MatchString(name) || name == "." || name == ".." {
-			errs = append(errs, fmt.Errorf("repository name %q must match %s and cannot be . or ..", name, repoNamePattern.String()))
+		if err := validateRepoName(name); err != nil {
+			errs = append(errs, err)
 		}
 		if repo.URL == "" {
-			errs = append(errs, fmt.Errorf("repositories.%s.url is required", name))
+			errs = append(errs, fmt.Errorf("repositories.%s.url is required: %w", name, ErrRepoURL))
+		} else if err := ValidateGitURL(repo.URL); err != nil {
+			errs = append(errs, fmt.Errorf("repositories.%s.url %q: %w", name, repo.URL, err))
+		}
+		if repo.Ref != "" {
+			if err := ValidateGitRef(repo.Ref); err != nil {
+				errs = append(errs, fmt.Errorf("repositories.%s.ref %q: %w", name, repo.Ref, err))
+			}
 		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// validateRepoName enforces the name-is-a-directory-component contract: the
+// name must match repoNamePattern (no separators, no leading dot), must not be
+// "." or "..", and must be within maxRepoNameLength.
+func validateRepoName(name string) error {
+	if name == "" {
+		return fmt.Errorf("repository name must not be empty: %w", ErrRepoName)
+	}
+	if len(name) > maxRepoNameLength {
+		return fmt.Errorf("repository name %q exceeds %d characters: %w", name, maxRepoNameLength, ErrRepoName)
+	}
+	if !repoNamePattern.MatchString(name) || name == "." || name == ".." {
+		return fmt.Errorf("repository name %q must match %s and cannot be . or ..: %w", name, repoNamePattern.String(), ErrRepoName)
+	}
+	return nil
+}
+
+// ValidateGitURL parses a Git remote URL and enforces an allowlist of safe
+// transports. It accepts:
+//
+//   - explicit-scheme URLs using ssh://, https://, or git:// (with a host), and
+//   - the scp-like SSH shorthand "[user@]host:path" (e.g. git@host:org/repo.git).
+//
+// It rejects everything else, in particular:
+//
+//   - a leading "-" (would be parsed by git as an option: argument injection),
+//   - the ext:: transport (arbitrary command execution),
+//   - file:// URLs and bare local paths (local-repository disclosure), and
+//   - any other scheme (http-less git, custom transports, etc.).
+//
+// Validating the URL at config load makes the `repo` package's `git clone`
+// safe by construction; the clone invocation still adds a "--" guard and
+// disables the ext/file protocols as defense in depth.
+func ValidateGitURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("must not be empty: %w", ErrRepoURL)
+	}
+	if strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("must not begin with '-': %w", ErrRepoURL)
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("must not contain whitespace: %w", ErrRepoURL)
+	}
+
+	// git treats a "transport::address" prefix (ext::, file:: via remote
+	// helpers) specially. url.Parse would read "ext" as the scheme, but be
+	// explicit and reject the "::" remote-helper form outright.
+	if idx := strings.Index(raw, "::"); idx != -1 {
+		transport := raw[:idx]
+		return fmt.Errorf("remote-helper transport %q is not allowed: %w", transport, ErrRepoURL)
+	}
+
+	// Detect an explicit scheme by looking for "://". A URL without one may be
+	// the scp-like shorthand, which url.Parse does not understand.
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("could not be parsed: %w", ErrRepoURL)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if _, ok := allowedURLSchemes[scheme]; !ok {
+			return fmt.Errorf("scheme %q is not allowed (use ssh://, https://, git://, or scp-like user@host:path): %w", u.Scheme, ErrRepoURL)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("scheme %q requires a host: %w", u.Scheme, ErrRepoURL)
+		}
+		return nil
+	}
+
+	// No explicit scheme: accept only the scp-like SSH shorthand. This rejects
+	// bare local paths ("/etc/passwd", "./repo", "repo") because they either
+	// start with a separator/dot or lack the "host:path" colon form.
+	if scpLikePattern.MatchString(raw) {
+		return nil
+	}
+	return fmt.Errorf("must use an allowed scheme (ssh://, https://, git://) or scp-like user@host:path; bare local paths are rejected: %w", ErrRepoURL)
+}
+
+// ValidateGitRef enforces a conservative refname format inspired by
+// git-check-ref-format. It rejects refs that would be dangerous or malformed as
+// a `git fetch` positional argument, in particular a leading "-" (argument
+// injection). The rules: non-empty, no leading "-", no ASCII control/space, no
+// "..", no "@{", no trailing "/" or ".lock", and none of the characters
+// ~ ^ : ? * [ \ (which git also forbids in refnames).
+//
+// This is intentionally stricter than git in some respects; refs used by Kalip
+// are operator-chosen branches, tags, or commit-ishes, none of which need the
+// rejected constructs. The fetch invocation additionally adds a "--" guard.
+func ValidateGitRef(ref string) error {
+	if ref == "" {
+		return fmt.Errorf("must not be empty: %w", ErrRepoRef)
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("must not begin with '-': %w", ErrRepoRef)
+	}
+	if strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") {
+		return fmt.Errorf("must not begin or end with '/': %w", ErrRepoRef)
+	}
+	if strings.HasSuffix(ref, ".lock") {
+		return fmt.Errorf("must not end with '.lock': %w", ErrRepoRef)
+	}
+	if strings.Contains(ref, "..") {
+		return fmt.Errorf("must not contain '..': %w", ErrRepoRef)
+	}
+	if strings.Contains(ref, "@{") {
+		return fmt.Errorf("must not contain '@{': %w", ErrRepoRef)
+	}
+	if strings.Contains(ref, "//") {
+		return fmt.Errorf("must not contain '//': %w", ErrRepoRef)
+	}
+	for _, r := range ref {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("must not contain control characters or whitespace: %w", ErrRepoRef)
+		}
+		switch r {
+		case '~', '^', ':', '?', '*', '[', '\\':
+			return fmt.Errorf("must not contain %q: %w", string(r), ErrRepoRef)
+		}
 	}
 	return nil
 }
