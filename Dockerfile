@@ -1,14 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Base images pinned by digest for reproducible builds.
-# Refresh digests deliberately when updating base images.
-# Resolved 2026-07-02 via Docker Hub registry API (docker-content-digest header).
-# (golang bumped to 1.24-alpine because go.mod requires go >= 1.24.0.)
-#
-# golang:1.24-alpine  -> sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
-# alpine:3.21         -> sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
+# Base images use floating "latest" tags (not version- or digest-pinned) so
+# builds pick up upstream patches automatically; the trade-off
+# (non-reproducible builds) is accepted. go.mod requires go >= 1.24.0, which
+# any current golang:alpine satisfies.
 
-FROM golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191 AS build
+FROM golang:alpine AS build
 WORKDIR /src
 # Copy go.sum explicitly (no glob) so a missing checksum file fails the build.
 COPY go.mod go.sum ./
@@ -17,7 +14,7 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /out/kalip ./cmd/kalip
 
-FROM alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
+FROM alpine:latest
 RUN apk add --no-cache ca-certificates git openssh-client sops age nss_wrapper \
     && addgroup -S -g 10001 kalip \
     && adduser -S -D -H -u 10001 -G kalip kalip \
