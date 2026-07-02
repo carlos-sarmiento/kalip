@@ -61,10 +61,22 @@ Fields:
   `vault.sops.json`, `vault.sops.yaml`, `vault.sops.yml`, `secrets.sops.json`,
   `secrets.sops.yaml`, `secrets.sops.yml` (see `config.example.yaml`).
 - `repositories` — required map from URL path segment to Git repository config.
-  - `url` — required Git SSH URL.
-  - `ref` — optional branch, tag, or commit-ish to fetch and check out. If
-    omitted, Kalip pulls the repository's default checked-out branch with
-    `git pull --ff-only`.
+  - `url` — required Git remote URL. Validated at config load: allowed forms
+    are `ssh://`, `https://`, `git://`, and the scp-like shorthand
+    `user@host:path`; the `ext::` transport, `file://` URLs, and bare local
+    paths are rejected.
+  - `ref` — optional branch, tag, or commit-ish to fetch and check out.
+    Validated at config load as a conservative refname: no leading `-`, no
+    whitespace or control characters, no `..`, and none of the characters git
+    forbids in refnames.
+
+On each request, Kalip syncs the checkout deterministically. With a `ref`
+configured, it runs `git fetch origin -- <ref>` followed by
+`git reset --hard FETCH_HEAD`. With no `ref`, it fetches and hard-resets to the
+remote's default branch (`origin/<default>`). Any local modifications to the
+checkout are discarded on every sync; force-pushed upstreams and switching a
+repository between `ref` and no-`ref` recover automatically. A missing,
+partial, or corrupt checkout is detected and re-cloned without operator action.
 
 The runtime environment must also provide:
 
