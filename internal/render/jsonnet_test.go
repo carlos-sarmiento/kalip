@@ -3,10 +3,12 @@ package render
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJsonnetRendererInjectsVault(t *testing.T) {
@@ -555,6 +557,389 @@ func TestJsonnetRendererRejectsSymlinkImportEscape(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "escapes repo root") {
 		t.Fatalf("expected repo-root escape error, got %v", err)
+	}
+}
+
+func TestJsonnetRendererRedactsVaultSecretsInErrors(t *testing.T) {
+	const secret = "S3CRET-VALUE-do-not-log"
+	cases := map[string]struct {
+		content       string
+		secretInCause bool
+	}{
+		"error":  {content: `error std.extVar('vault').password`, secretInCause: true},
+		"assert": {content: `assert std.extVar('vault').password == "" : std.extVar('vault').password; {}`, secretInCause: true},
+		// parseJson echoes only a fragment of the input into the error.
+		"parseJson": {content: `{x: std.parseJson(std.extVar('vault').password)}`},
+	}
+	for name, tc := range cases {
+		content := tc.content
+		secretInCause := tc.secretInCause
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), content)
+
+			_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+				RepoRoot: root,
+				RelPath:  "app.jsonnet",
+				Vault:    map[string]any{"password": secret},
+			})
+			if err == nil {
+				t.Fatal("expected evaluation error")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaks vault secret: %v", err)
+			}
+			if !strings.Contains(err.Error(), "redacted") {
+				t.Fatalf("error is not marked redacted: %v", err)
+			}
+			var redacted *redactedError
+			if !errors.As(err, &redacted) {
+				t.Fatalf("error is not a redactedError: %[1]T %[1]v", err)
+			}
+			if secretInCause && !strings.Contains(redacted.Cause().Error(), secret) {
+				t.Fatalf("redacted cause should retain the original message, got: %v", redacted.Cause())
+			}
+		})
+	}
+}
+
+func TestJsonnetRendererRedactsModuleSecretsInErrors(t *testing.T) {
+	const secret = "M0DULE-SECRET-do-not-log"
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `import "lib.libsonnet"`)
+	writeRenderTestFile(t, filepath.Join(root, "lib.libsonnet"), `error kalip.secrets.password`)
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "lib.libsonnet"): map[string]any{"password": secret},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected evaluation error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaks module secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "redacted") {
+		t.Fatalf("error is not marked redacted: %v", err)
+	}
+}
+
+func TestJsonnetRendererRedactedErrorKeepsSourceLocation(t *testing.T) {
+	root := t.TempDir()
+	appPath := filepath.Join(root, "app.jsonnet")
+	writeRenderTestFile(t, appPath, `error std.extVar('vault').password`)
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{"password": "SECRET"},
+	})
+	if err == nil {
+		t.Fatal("expected evaluation error")
+	}
+	if !strings.Contains(err.Error(), "app.jsonnet") {
+		t.Fatalf("redacted error should keep the source location: %v", err)
+	}
+}
+
+func TestJsonnetRendererPreservesImporterErrorMessages(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{value: import "missing.libsonnet"}`)
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "couldn't open import") {
+		t.Fatalf("expected importer error to be preserved, got %v", err)
+	}
+}
+
+func TestJsonnetRendererReturnsPromptlyOnCancelledContext(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{value: 1}`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := NewJsonnetRenderer().Render(ctx, Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestJsonnetRendererAbandonsEvaluationOnDeadline(t *testing.T) {
+	root := t.TempDir()
+	// A computation that takes far longer than the deadline; go-jsonnet
+	// cannot be interrupted, so Render must return without waiting for it.
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"),
+		`{value: std.foldl(function(acc, i) acc + i, std.range(1, 50000000), 0)}`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := NewJsonnetRenderer().Render(ctx, Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("Render did not return promptly after deadline: took %s", elapsed)
+	}
+}
+
+func TestJsonnetRendererBoundsRecursionWithMaxStack(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local f(x) = f(x + 1); f(0)`)
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	if err == nil {
+		t.Fatal("expected max-stack runtime error")
+	}
+	if !strings.Contains(err.Error(), "runtime error") {
+		t.Fatalf("expected redacted runtime error, got %v", err)
+	}
+}
+
+func TestJsonnetRendererRejectsOversizedImport(t *testing.T) {
+	restore := maxJsonnetImportBytes
+	maxJsonnetImportBytes = 128
+	defer func() { maxJsonnetImportBytes = restore }()
+
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{value: importstr "big.txt"}`)
+	writeRenderTestFile(t, filepath.Join(root, "big.txt"), strings.Repeat("a", 256))
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "maximum import size") {
+		t.Fatalf("expected import size limit error, got %v", err)
+	}
+}
+
+func TestJsonnetRendererRejectsOversizedEntryFile(t *testing.T) {
+	restore := maxJsonnetImportBytes
+	maxJsonnetImportBytes = 64
+	defer func() { maxJsonnetImportBytes = restore }()
+
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{value: "`+strings.Repeat("a", 128)+`"}`)
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "maximum import size") {
+		t.Fatalf("expected import size limit error, got %v", err)
+	}
+}
+
+func TestJsonnetRendererRejectsOversizedOutput(t *testing.T) {
+	restore := maxJsonnetOutputBytes
+	maxJsonnetOutputBytes = 1024
+	defer func() { maxJsonnetOutputBytes = restore }()
+
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `{data: std.repeat("a", 100000)}`)
+
+	_, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "maximum output size") {
+		t.Fatalf("expected output size limit error, got %v", err)
+	}
+}
+
+func TestJsonnetRendererWrapsNestedEvaluatedImports(t *testing.T) {
+	root := t.TempDir()
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local viaLocal = import "one.libsonnet";
+{
+  fromLocal: viaLocal,
+  fromArray: [import "two.libsonnet"],
+  fromObject: { inner: import "three.libsonnet" },
+  fromCall: std.prune(import "four.libsonnet"),
+}`)
+	for _, name := range []string{"one", "two", "three", "four"} {
+		writeRenderTestFile(t, filepath.Join(root, name+".libsonnet"), `{token: kalip.secrets.token}`)
+	}
+
+	loader := fakeModuleSecrets{}
+	for _, name := range []string{"one", "two", "three", "four"} {
+		loader[filepath.Join(root, name+".libsonnet")] = map[string]any{"token": "secret-" + name}
+	}
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot:      root,
+		RelPath:       "app.jsonnet",
+		Vault:         map[string]any{},
+		ModuleSecrets: loader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(resp.Body)
+	for _, want := range []string{
+		`"token": "secret-one"`,
+		`"token": "secret-two"`,
+		`"token": "secret-three"`,
+		`"token": "secret-four"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("nested evaluated import missing module secrets %s: %s", want, body)
+		}
+	}
+}
+
+func TestJsonnetRendererNeverWrapsNestedRawImports(t *testing.T) {
+	root := t.TempDir()
+	snippet := `{ value: "raw" }`
+	writeRenderTestFile(t, filepath.Join(root, "app.jsonnet"), `local viaLocal = importstr "snippet.libsonnet";
+{
+  fromLocal: viaLocal,
+  fromArray: [importstr "snippet.libsonnet"],
+  fromObject: { inner: importbin "snippet.libsonnet" },
+}`)
+	writeRenderTestFile(t, filepath.Join(root, "snippet.libsonnet"), snippet)
+
+	resp, err := NewJsonnetRenderer().Render(context.Background(), Request{
+		RepoRoot: root,
+		RelPath:  "app.jsonnet",
+		Vault:    map[string]any{},
+		ModuleSecrets: fakeModuleSecrets{
+			filepath.Join(root, "snippet.libsonnet"): map[string]any{"password": "SECRET"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got struct {
+		FromLocal  string `json:"fromLocal"`
+		FromArray  []string
+		FromObject struct {
+			Inner []int `json:"inner"`
+		} `json:"fromObject"`
+	}
+	if err := json.Unmarshal(resp.Body, &got); err != nil {
+		t.Fatalf("unmarshal response: %v; body: %s", err, resp.Body)
+	}
+	if got.FromLocal != snippet {
+		t.Fatalf("raw import via local = %q, want %q", got.FromLocal, snippet)
+	}
+	body := string(resp.Body)
+	for _, banned := range []string{"SECRET", "mergeSecrets", "kalip.withSecrets"} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("raw import gained wrapper/secrets (%s): %s", banned, body)
+		}
+	}
+	if len(got.FromObject.Inner) != len(snippet) {
+		t.Fatalf("raw binary length = %d, want %d", len(got.FromObject.Inner), len(snippet))
+	}
+}
+
+func TestJsonnetStringUnescape(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr string
+	}{
+		{name: "plain", input: "hello", want: "hello"},
+		{name: "empty", input: "", want: ""},
+		{name: "double quote", input: `\"`, want: `"`},
+		{name: "single quote", input: `\'`, want: `'`},
+		{name: "backslash", input: `\\`, want: `\`},
+		{name: "forward slash", input: `\/`, want: `/`},
+		{name: "backspace", input: `\b`, want: "\b"},
+		{name: "form feed", input: `\f`, want: "\f"},
+		{name: "newline", input: `\n`, want: "\n"},
+		{name: "carriage return", input: `\r`, want: "\r"},
+		{name: "tab", input: `\t`, want: "\t"},
+		{name: "all simple escapes mixed", input: `a\"b\'c\\d\/e\bf\fg\nh\ri\tj`, want: "a\"b'c\\d/e\bf\fg\nh\ri\tj"},
+		{name: "bmp unicode", input: `\u0041`, want: "A"},
+		{name: "bmp unicode non-ascii", input: `\u00e9`, want: "\u00e9"},
+		{name: "bmp unicode uppercase hex", input: `\u00E9`, want: "\u00e9"},
+		{name: "surrogate pair", input: `\ud83d\ude00`, want: "\U0001F600"},
+		{name: "surrogate pair in text", input: `x\ud83d\ude00y`, want: "x\U0001F600y"},
+		// A lone low surrogate is treated as the high half of a pair, matching
+		// go-jsonnet's parser.StringUnescape: the following \uXXXX cannot form a
+		// valid pair, so utf16.DecodeRune yields U+FFFD.
+		{name: "low surrogate followed by low surrogate", input: `\ude00\ude00`, want: "�"},
+		{name: "truncated backslash", input: `\`, wantErr: "truncated escape sequence"},
+		{name: "unknown escape", input: `\x`, wantErr: "unknown escape sequence"},
+		{name: "truncated unicode", input: `\u12`, wantErr: "truncated unicode escape sequence"},
+		{name: "malformed unicode hex", input: `\uzzzz`, wantErr: "malformed"},
+		{name: "lone high surrogate at end", input: `\ud83d`, wantErr: "truncated unicode surrogate pair"},
+		{name: "high surrogate followed by text", input: `\ud83dxxxxxx`, wantErr: "missing low surrogate"},
+		{name: "high surrogate with truncated low", input: `\ud83d\u12`, wantErr: "surrogate"},
+		{name: "high surrogate with malformed low", input: `\ud83d\uzzzz`, wantErr: "malformed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := jsonnetStringUnescape(tc.input)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("jsonnetStringUnescape(%q) error = %v, want containing %q", tc.input, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("jsonnetStringUnescape(%q) error = %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Fatalf("jsonnetStringUnescape(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInsideRoot(t *testing.T) {
+	sep := string(filepath.Separator)
+	root := filepath.Join(sep+"srv", "repo")
+	tests := []struct {
+		name      string
+		candidate string
+		want      bool
+	}{
+		{name: "root itself", candidate: root, want: true},
+		{name: "direct child", candidate: filepath.Join(root, "file.jsonnet"), want: true},
+		{name: "nested child", candidate: filepath.Join(root, "a", "b", "c"), want: true},
+		{name: "parent", candidate: filepath.Join(sep+"srv", ""), want: false},
+		{name: "sibling", candidate: filepath.Join(sep+"srv", "other"), want: false},
+		{name: "sibling sharing prefix", candidate: root + "-evil", want: false},
+		{name: "sibling sharing prefix with child", candidate: filepath.Join(root+"-evil", "x"), want: false},
+		{name: "outside entirely", candidate: filepath.Join(sep+"etc", "passwd"), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := insideRoot(root, tc.candidate); got != tc.want {
+				t.Fatalf("insideRoot(%q, %q) = %v, want %v", root, tc.candidate, got, tc.want)
+			}
+		})
 	}
 }
 
