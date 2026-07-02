@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -19,6 +18,13 @@ import (
 	"github.com/carlos-sarmiento/kalip/internal/vault"
 )
 
+// maxConcurrentRequests is the maximum number of requests handled concurrently.
+// Requests beyond this cap receive 503 Service Unavailable immediately.
+// Each accepted request may trigger a git fetch + render, which is CPU/IO
+// heavy, so a modest cap prevents runaway goroutine/fd exhaustion when many
+// clients pile up. Adjust via a future config field if needed.
+const maxConcurrentRequests = 64
+
 func main() {
 	configPath := flag.String("config", config.DefaultPath, "path to config.yaml")
 	flag.Parse()
@@ -31,6 +37,32 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := run(cfg, logger); err != nil {
+		logger.Error("kalip exited with error", "error", err)
+		os.Exit(1)
+	}
+
+	logger.Info("kalip stopped")
+}
+
+// run wires up the HTTP server and blocks until SIGINT/SIGTERM or a fatal
+// error. It returns a non-nil error when the server fails to start (e.g.
+// address already in use) so that main can exit non-zero:
+// supervisors (systemd, Kubernetes, Docker restart policies) that key off the
+// exit code now see the failure.
+func run(cfg config.Config, logger *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runWithContext(ctx, cfg, logger)
+}
+
+// runWithContext is the testable core of run. It starts the HTTP server and
+// blocks until ctx is cancelled or a fatal bind error occurs.
+//
+// It returns a non-nil error when the server fails to start (e.g. address
+// already in use) so callers can exit non-zero. runWithContext is
+// intentionally free of os.Exit calls so it can be exercised by tests.
+func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	stores := make(map[string]*repo.GitStore, len(cfg.Repositories))
 	for name, repoCfg := range cfg.Repositories {
 		stores[name] = repo.NewGitStore(repo.Config{
@@ -50,31 +82,83 @@ func main() {
 		Token: cfg.Token,
 	}, repoStore, vault.NewSOPSLoader(cfg.VaultNames), registry, logger)
 
+	// WriteTimeout is set to the 30 s render budget plus a generous 60 s
+	// transfer allowance; IdleTimeout reclaims keep-alive connections held by
+	// slow or idle clients. A semaphore middleware (concurrencyLimitMiddleware)
+	// caps the number of simultaneously-handled requests.
+	//
+	// WriteTimeout:      30 s render + 60 s transfer = 90 s
+	// IdleTimeout:       60 s — reclaim idle keep-alive connections
+	// ReadHeaderTimeout: 5 s  — guards request header reads (unchanged)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           handler,
+		Handler:           concurrencyLimitMiddleware(handler, maxConcurrentRequests, logger),
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      90 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
+	// serveErr receives the error from ListenAndServe (buffered so the
+	// goroutine never blocks).
+	serveErr := make(chan error, 1)
 	go func() {
-		logger.Info("kalip listening", "addr", cfg.Addr, "config", *configPath)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("kalip listening", "addr", cfg.Addr)
+		err := httpServer.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "error", err)
-			stop()
+			serveErr <- err
+		} else {
+			serveErr <- nil
 		}
 	}()
 
-	<-ctx.Done()
+	// Block until: (a) a signal/cancel arrives, or (b) ListenAndServe returns
+	// with a non-ErrServerClosed error (bind failure, etc.).
+	select {
+	case <-ctx.Done():
+		// Signal or external cancel — proceed to graceful shutdown below.
+	case err := <-serveErr:
+		// ListenAndServe failed before we even started serving (e.g.
+		// address already in use). Return the error so main exits non-zero.
+		// There is nothing to drain, so skip Shutdown.
+		if err != nil {
+			return err
+		}
+		// err == nil means ErrServerClosed came from a Shutdown call we did
+		// not initiate — unlikely but fall through to the shutdown path.
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server shutdown failed", "error", err)
-		os.Exit(1)
+		return err
 	}
 
-	fmt.Fprintln(os.Stderr, "kalip stopped")
+	// Drain the goroutine channel so we do not leak the goroutine.
+	<-serveErr
+
+	return nil
+}
+
+// concurrencyLimitMiddleware wraps h with a semaphore that allows at most n
+// concurrent in-flight requests. When saturated it immediately returns
+// 503 Service Unavailable and logs a warning.
+func concurrencyLimitMiddleware(h http.Handler, n int, logger *slog.Logger) http.Handler {
+	sem := make(chan struct{}, n)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			h.ServeHTTP(w, r)
+		default:
+			logger.Warn("concurrency limit reached, rejecting request",
+				"remote_addr", r.RemoteAddr,
+				"method", r.Method,
+				"path", r.URL.Path,
+				"limit", n,
+			)
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		}
+	})
 }
