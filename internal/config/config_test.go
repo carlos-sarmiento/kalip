@@ -304,3 +304,14 @@ func TestApplyDefaults(t *testing.T) {
 		t.Errorf("Ref not trimmed: %q", repo.Ref)
 	}
 }
+
+func TestDefaultVaultNamesReturnsCopy(t *testing.T) {
+	got := DefaultVaultNames()
+	if len(got) == 0 {
+		t.Fatal("DefaultVaultNames returned no names")
+	}
+	got[0] = "changed"
+	if defaultVaultNames[0] == "changed" {
+		t.Fatal("DefaultVaultNames exposed mutable package defaults")
+	}
+}

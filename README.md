@@ -343,6 +343,49 @@ curl \
   http://localhost:8080/configs/env/prod/app.jsonnet
 ```
 
+## Local rendering
+
+The `render` command evaluates a file directly from an existing local checkout.
+It performs no Git clone, fetch, or reset, and writes the rendered JSON to
+standard output. Jsonnet files use the same vault discovery, SOPS decryption,
+repo-contained importer, and per-module secret merging as the HTTP service.
+Rendered output can contain plaintext secrets; do not redirect it into the
+repository or send it to untrusted logs.
+
+Render using SOPS credentials already present in the environment:
+
+```sh
+kalip render \
+  --repo-root ~/src/service-configs \
+  demo-app/config.jsonnet
+```
+
+To inject an age identity through standard input, pass `-` to
+`--sops-age-key-file`:
+
+```sh
+secret-command | kalip render \
+  --repo-root ~/src/service-configs \
+  --sops-age-key-file - \
+  demo-app/config.jsonnet
+```
+
+The age identity can instead come from a text file inside the repository. A
+relative key path is resolved against `--repo-root` and cannot escape it:
+
+```sh
+kalip render \
+  --repo-root ~/src/service-configs \
+  --sops-age-key-file .local/sops-age-key.txt \
+  demo-app/config.jsonnet
+```
+
+The supplied value is passed only to `sops` as `SOPS_AGE_KEY`; Kalip does not
+add it to its own environment or place it in command-line arguments. Keep local
+key files ignored and never commit them. When a repo-local key file is used,
+Kalip also excludes that file from Jsonnet imports so the rendered template
+cannot read it with `importstr` or `importbin`.
+
 ## Health check
 
 `GET /-/healthz` returns `204 No Content` and does not require authentication.

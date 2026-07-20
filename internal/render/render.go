@@ -7,11 +7,12 @@ import (
 )
 
 type Request struct {
-	RepoRoot      string
-	RelPath       string
-	AbsPath       string
-	Vault         any
-	ModuleSecrets ModuleSecretsLoader
+	RepoRoot            string
+	RelPath             string
+	AbsPath             string
+	Vault               any
+	ModuleSecrets       ModuleSecretsLoader
+	ExcludedImportPaths []string
 }
 
 type ModuleSecretsLoader interface {

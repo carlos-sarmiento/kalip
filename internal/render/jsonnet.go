@@ -86,7 +86,7 @@ func (JsonnetRenderer) Render(ctx context.Context, req Request) (Response, error
 		absPath = filepath.Join(req.RepoRoot, filepath.FromSlash(req.RelPath))
 	}
 
-	importer, err := newSafeImporter(ctx, req.RepoRoot, req.ModuleSecrets)
+	importer, err := newSafeImporter(ctx, req.RepoRoot, req.ModuleSecrets, req.ExcludedImportPaths)
 	if err != nil {
 		return Response{}, err
 	}
@@ -218,6 +218,7 @@ type safeImporter struct {
 	ctx                 context.Context
 	root                string
 	moduleSecrets       ModuleSecretsLoader
+	excludedPaths       map[string]struct{}
 	cache               map[string]jsonnet.Contents
 	wrappedImportPrefix string
 	wrappedImports      map[string]string
@@ -228,7 +229,7 @@ type safeImporter struct {
 	importErr error
 }
 
-func newSafeImporter(ctx context.Context, root string, moduleSecrets ModuleSecretsLoader) (*safeImporter, error) {
+func newSafeImporter(ctx context.Context, root string, moduleSecrets ModuleSecretsLoader, excludedPaths []string) (*safeImporter, error) {
 	wrappedPrefix, err := newWrappedImportPrefix()
 	if err != nil {
 		return nil, err
@@ -242,10 +243,29 @@ func newSafeImporter(ctx context.Context, root string, moduleSecrets ModuleSecre
 	if err != nil {
 		return nil, fmt.Errorf("resolve jsonnet import root symlinks: %w", err)
 	}
+	realExcludedPaths := make(map[string]struct{}, len(excludedPaths))
+	for _, excludedPath := range excludedPaths {
+		if excludedPath == "" {
+			continue
+		}
+		absExcludedPath, err := filepath.Abs(excludedPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve excluded jsonnet import path: %w", err)
+		}
+		realExcludedPath, err := filepath.EvalSymlinks(absExcludedPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve excluded jsonnet import path symlinks: %w", err)
+		}
+		if !pathsafe.Within(realRoot, realExcludedPath) {
+			return nil, errors.New("excluded jsonnet import path is outside repo root")
+		}
+		realExcludedPaths[realExcludedPath] = struct{}{}
+	}
 	return &safeImporter{
 		ctx:                 ctx,
 		root:                realRoot,
 		moduleSecrets:       moduleSecrets,
+		excludedPaths:       realExcludedPaths,
 		cache:               map[string]jsonnet.Contents{},
 		wrappedImportPrefix: wrappedPrefix,
 		wrappedImports:      map[string]string{},
@@ -343,6 +363,9 @@ func (i *safeImporter) importCandidate(candidate string, wrappedImportID string)
 	}
 	if !pathsafe.Within(i.root, realCandidate) {
 		return jsonnet.Contents{}, "", fmt.Errorf("jsonnet import path escapes repo root: %q", candidate)
+	}
+	if _, excluded := i.excludedPaths[realCandidate]; excluded {
+		return jsonnet.Contents{}, "", errors.New("jsonnet import path is excluded")
 	}
 
 	cacheKey := realCandidate

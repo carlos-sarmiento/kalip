@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -26,6 +27,30 @@ import (
 const maxConcurrentRequests = 64
 
 func main() {
+	flag.Usage = func() {
+		output := flag.CommandLine.Output()
+		_, _ = fmt.Fprintln(output, "Usage:")
+		_, _ = fmt.Fprintln(output, "  kalip [options]")
+		_, _ = fmt.Fprintln(output, "  kalip render [render-options] <path-in-repo>")
+		_, _ = fmt.Fprintln(output)
+		_, _ = fmt.Fprintln(output, "Commands:")
+		_, _ = fmt.Fprintln(output, "  render  render a file directly from a local repository checkout")
+		_, _ = fmt.Fprintln(output)
+		_, _ = fmt.Fprintln(output, "Server options:")
+		flag.PrintDefaults()
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "render" {
+		if err := runRenderCommand(context.Background(), os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			_, _ = fmt.Fprintf(os.Stderr, "kalip render: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	configPath := flag.String("config", config.DefaultPath, "path to config.yaml")
 	flag.Parse()
 

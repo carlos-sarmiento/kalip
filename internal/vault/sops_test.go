@@ -228,6 +228,33 @@ func TestLoadDecryptsAndParses(t *testing.T) {
 	}
 }
 
+func TestWithAgeKeyOverridesInheritedSOPSAgeEnvironmentForChildOnly(t *testing.T) {
+	const injectedKey = "AGE-SECRET-KEY-1TEST"
+	t.Setenv("SOPS_AGE_KEY", "inherited-wrong-key")
+	t.Setenv("SOPS_AGE_KEY_FILE", "/inherited/wrong/key-file")
+	t.Setenv("SOPS_AGE_KEY_CMD", "inherited-wrong-command")
+	t.Setenv("EXPECTED_SOPS_AGE_KEY", injectedKey)
+	stubSops(t, `
+if [ "${SOPS_AGE_KEY:-}" != "${EXPECTED_SOPS_AGE_KEY}" ]; then exit 41; fi
+if [ -n "${SOPS_AGE_KEY_FILE:-}" ]; then exit 42; fi
+if [ -n "${SOPS_AGE_KEY_CMD:-}" ]; then exit 43; fi
+printf '%s' '{"ok":true}'
+`)
+	target, _ := vaultFixture(t)
+
+	loader := NewSOPSLoader(nil).WithAgeKey(injectedKey)
+	value, _, err := loader.Load(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(value, map[string]any{"ok": true}) {
+		t.Fatalf("value = %#v, want injected-key response", value)
+	}
+	if got := os.Getenv("SOPS_AGE_KEY"); got != "inherited-wrong-key" {
+		t.Fatalf("parent SOPS_AGE_KEY = %q, want inherited value unchanged", got)
+	}
+}
+
 // TestLoadErrorNeverLeaksSopsOutput is the regression test for the plaintext
 // leak: markers emitted by a failing sops on stdout (partial plaintext) and
 // stderr (key material / diagnostics) must never appear in the returned error.

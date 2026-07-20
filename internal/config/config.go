@@ -69,6 +69,13 @@ var (
 	scpLikePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9._-]+)?:.+$`)
 )
 
+// DefaultVaultNames returns a copy of the default adjacent vault filenames.
+// The copy lets callers such as the local render command use the same lookup
+// behavior as the server without being able to mutate package defaults.
+func DefaultVaultNames() []string {
+	return append([]string(nil), defaultVaultNames...)
+}
+
 type Config struct {
 	Addr         string                      `yaml:"addr"`
 	Token        string                      `yaml:"-"`

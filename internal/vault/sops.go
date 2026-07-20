@@ -66,6 +66,8 @@ type SOPSLoader struct {
 	sopsPath  string
 	sopsErr   error
 	maxOutput int64
+	ageKey    string
+	hasAgeKey bool
 }
 
 func NewSOPSLoader(names []string) SOPSLoader {
@@ -79,6 +81,15 @@ func NewSOPSLoader(names []string) SOPSLoader {
 		sopsErr:   sopsErr,
 		maxOutput: defaultMaxDecryptedOutput,
 	}
+}
+
+// WithAgeKey returns a copy of the loader that injects age identity text into
+// the sops child process through SOPS_AGE_KEY. The parent process environment
+// is not modified, and the key is never placed in command-line arguments.
+func (l SOPSLoader) WithAgeKey(ageKey string) SOPSLoader {
+	l.ageKey = ageKey
+	l.hasAgeKey = true
+	return l
 }
 
 func (l SOPSLoader) Load(ctx context.Context, targetPath string) (any, string, error) {
@@ -144,6 +155,9 @@ func (l SOPSLoader) decrypt(ctx context.Context, vaultPath string) ([]byte, erro
 	// "--" guarantees the path is never parsed as an option, regardless of
 	// future path-construction changes.
 	cmd := exec.CommandContext(ctx, l.sopsPath, "--decrypt", "--output-type", "json", "--", vaultPath)
+	if l.hasAgeKey {
+		cmd.Env = environmentWithAgeKey(l.ageKey)
+	}
 	stdout := &boundedBuffer{max: l.maxOutput}
 	cmd.Stdout = stdout
 	cmd.Stderr = io.Discard
@@ -167,6 +181,21 @@ func (l SOPSLoader) decrypt(ctx context.Context, vaultPath string) ([]byte, erro
 		return nil, fmt.Errorf("decrypt vault %s: run sops: %w", vaultPath, err)
 	}
 	return stdout.buf.Bytes(), nil
+}
+
+func environmentWithAgeKey(ageKey string) []string {
+	env := os.Environ()
+	filtered := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case "SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE", "SOPS_AGE_KEY_CMD":
+			continue
+		default:
+			filtered = append(filtered, entry)
+		}
+	}
+	return append(filtered, "SOPS_AGE_KEY="+ageKey)
 }
 
 var errOutputLimitExceeded = errors.New("decrypted output limit exceeded")
