@@ -23,7 +23,7 @@ func runRenderCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 	flags.Usage = func() {
 		_, _ = fmt.Fprintln(stderr, "Usage: kalip render [options] <path-in-repo>")
 		_, _ = fmt.Fprintln(stderr)
-		_, _ = fmt.Fprintln(stderr, "Render a JSON or Jsonnet file directly from a local repository checkout.")
+		_, _ = fmt.Fprintln(stderr, "Render a JSON, Jsonnet, or YAML file directly from a local repository checkout.")
 		_, _ = fmt.Fprintln(stderr)
 		_, _ = fmt.Fprintln(stderr, "Options:")
 		flags.PrintDefaults()

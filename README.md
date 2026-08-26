@@ -9,6 +9,8 @@ dispatches the file to a renderer plugin. The initial renderer set supports:
 - `.jsonnet` — evaluates Jsonnet, injects optional decrypted SOPS data, and
   merges per-module sibling secrets when present.
 - `.json` — returns the JSON file from the repository as-is.
+- `.yaml` / `.yml` — validates and normalizes one typed YAML document, then
+  merges an optional file-specific SOPS secret overlay.
 
 HTTPS termination is intentionally out of scope. Kalip only speaks HTTP and is
 expected to sit behind a reverse proxy.
@@ -208,6 +210,9 @@ The resulting JSON value is passed to Jsonnet as external code named `vault`.
 Renderers that do not need vault data, such as the JSON renderer, do not attempt
 decryption.
 
+YAML uses a separate file-specific overlay contract described below. Configured
+generic vault names such as `vault.sops.yaml` are never merged into YAML output.
+
 Kalip does not manage SOPS keys. The Kalip process must run in an environment
 where `sops --decrypt` already works for the repository files. For example, when
 using SOPS with age, pass the age identity to Kalip with one of SOPS' normal
@@ -343,14 +348,89 @@ curl \
   http://localhost:8080/configs/env/prod/app.jsonnet
 ```
 
+## YAML secret overlays
+
+Kalip serves `.yaml` and `.yml` case-insensitively as structural, typed data.
+The public file must contain exactly one non-empty YAML document. Duplicate
+mapping keys and malformed documents are rejected.
+
+A public YAML file can have one file-specific sibling SOPS overlay. For
+`env/prod/service.yaml`, Kalip recognizes:
+
+1. `env/prod/service.secrets.sops.yaml` (canonical and recommended)
+2. `env/prod/service.secrets.sops.yml`
+3. `env/prod/service.secrets.sops.json`
+
+If more than one candidate exists, rendering fails as ambiguous. Symlinked
+candidates are ignored under the same containment policy as existing vaults.
+When no candidate exists, Kalip validates and normalizes the public document
+without invoking SOPS.
+
+Kalip asks SOPS for JSON output and merges that typed result into the public
+YAML node tree. Overlay data is therefore limited to JSON-compatible objects
+with string keys, arrays, strings, numbers, booleans, and null. It cannot carry
+YAML tags, aliases, merge keys, timestamps, or rendering directives.
+
+Mappings merge recursively. Overlay scalars replace public scalars while
+retaining their overlay type, and overlay-only keys are appended. A new array
+at a previously absent public path is inserted directly and needs no marker.
+
+Array-on-array collisions fail unless the public array selects exactly one
+policy. Use positional merge when array indices are stable:
+
+```yaml
+# service.yaml
+accounts: !kalip/merge-positional-array
+  - name: primary
+  - name: secondary
+```
+
+If `service.secrets.sops.yaml` decrypts to this logical shape:
+
+```yaml
+accounts:
+  - credential: first-placeholder
+  - credential: second-placeholder
+```
+
+the arrays must have equal lengths, and Kalip recursively merges item zero with
+item zero, item one with item one, and so on. A nested array collision needs its
+own directive.
+
+Use full replacement when the overlay owns the complete array:
+
+```yaml
+allowedNetworks: !kalip/overwrite-array
+  - 10.0.0.0/8
+```
+
+The overlay array may have a different length in this mode. Kalip strips both
+directive tags from successful output, including output rendered without an
+overlay. Structural collisions between a mapping, array, and scalar fail
+closed; scalar-to-scalar replacement is the only cross-tag replacement.
+
+Untouched public anchors and aliases are preserved. Kalip rejects a merge at
+an alias or within an anchor target referenced by an alias so an overlay cannot
+mutate multiple locations indirectly.
+
+Example request:
+
+```sh
+curl \
+  -H "Authorization: Bearer $KALIP_TOKEN" \
+  http://localhost:8080/configs/env/prod/service.yaml
+```
+
 ## Local rendering
 
 The `render` command evaluates a file directly from an existing local checkout.
-It performs no Git clone, fetch, or reset, and writes the rendered JSON to
+It performs no Git clone, fetch, or reset, and writes the rendered document to
 standard output. Jsonnet files use the same vault discovery, SOPS decryption,
 repo-contained importer, and per-module secret merging as the HTTP service.
-Rendered output can contain plaintext secrets; do not redirect it into the
-repository or send it to untrusted logs.
+YAML files use the same typed parser, file-specific overlay discovery, merge
+rules, directives, limits, and redaction path as HTTP rendering. Rendered output
+can contain plaintext secrets; do not redirect it into the repository or send
+it to untrusted logs.
 
 Render using SOPS credentials already present in the environment:
 

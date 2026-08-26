@@ -1,16 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/carlos-sarmiento/kalip/internal/render"
 	"github.com/carlos-sarmiento/kalip/internal/repo"
+	"gopkg.in/yaml.v3"
 )
 
 type fakeRepo struct{ roots map[string]string }
@@ -26,6 +29,19 @@ func (f fakeRepo) Sync(_ context.Context, name string) (string, error) {
 type fakeVault struct{ value any }
 
 func (f fakeVault) Load(context.Context, string) (any, string, error) { return f.value, "", nil }
+
+type fakeOverlayVault struct {
+	node *yaml.Node
+	err  error
+}
+
+func (f fakeOverlayVault) Load(context.Context, string) (any, string, error) {
+	return map[string]any{}, "", nil
+}
+
+func (f fakeOverlayVault) LoadSecretOverlay(context.Context, string) (*yaml.Node, string, error) {
+	return f.node, "service.secrets.sops.yaml", f.err
+}
 
 // ---------------------------------------------------------------------------
 // Existing tests (kept + adapted)
@@ -420,6 +436,115 @@ func TestNosniffHeaderPresentOnHEAD(t *testing.T) {
 	}
 }
 
+func TestServeHTTPReturnsYAMLForGETAndHEAD(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "service.yaml", "public: true\n")
+	srv := newYAMLTestServer(root, nil, discardLogger())
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			req := httptest.NewRequest(method, "/configs/service.yaml", nil)
+			req.Header.Set("Authorization", "Bearer test-token")
+			res := httptest.NewRecorder()
+			srv.ServeHTTP(res, req)
+
+			if res.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", res.Code, res.Body.String())
+			}
+			if got := res.Header().Get("Content-Type"); got != "application/yaml; charset=utf-8" {
+				t.Fatalf("Content-Type = %q", got)
+			}
+			if got := res.Header().Get("X-Kalip-Renderer"); got != "yaml" {
+				t.Fatalf("X-Kalip-Renderer = %q", got)
+			}
+			if got := res.Header().Get("X-Kalip-Repo"); got != "configs" {
+				t.Fatalf("X-Kalip-Repo = %q", got)
+			}
+			if got := res.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("X-Content-Type-Options = %q", got)
+			}
+			if method == http.MethodHead && res.Body.Len() != 0 {
+				t.Fatalf("HEAD body length = %d, want 0", res.Body.Len())
+			}
+			if method == http.MethodGet && !strings.Contains(res.Body.String(), "public: true") {
+				t.Fatalf("GET body = %q", res.Body.String())
+			}
+		})
+	}
+}
+
+func TestServeHTTPYAMLOverlayMerge(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "service.yml", "database:\n  host: public.example\n")
+	overlay := parseYAMLTestNode(t, `{"database":{"credential":"injected-placeholder"}}`)
+	srv := newYAMLTestServer(root, overlay, discardLogger())
+	req := httptest.NewRequest(http.MethodGet, "/configs/service.yml", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	res := httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", res.Code, res.Body.String())
+	}
+	if !strings.Contains(res.Body.String(), "injected-placeholder") {
+		t.Fatalf("rendered body did not contain overlay value: %s", res.Body.String())
+	}
+}
+
+func TestServeHTTPYAMLFailuresAreGenericAndRedacted(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "malformed.yaml", "value: [unterminated\n")
+	writeTestFile(t, root, "collision.yaml", "database: {}\n")
+
+	t.Run("malformed", func(t *testing.T) {
+		srv := newYAMLTestServer(root, nil, discardLogger())
+		req := httptest.NewRequest(http.MethodGet, "/configs/malformed.yaml", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		if res.Code != http.StatusInternalServerError || res.Body.String() != "failed to render file\n" {
+			t.Fatalf("response = (%d, %q), want generic render failure", res.Code, res.Body.String())
+		}
+	})
+
+	t.Run("merge-redaction", func(t *testing.T) {
+		const marker = "SENSITIVE_OVERLAY_VALUE_MARKER"
+		logger, handler := capturingLogger()
+		overlay := parseYAMLTestNode(t, `{"database":"`+marker+`"}`)
+		srv := newYAMLTestServer(root, overlay, logger)
+		req := httptest.NewRequest(http.MethodGet, "/configs/collision.yaml", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		if res.Code != http.StatusInternalServerError || res.Body.String() != "failed to render file\n" {
+			t.Fatalf("response = (%d, %q), want generic render failure", res.Code, res.Body.String())
+		}
+		var logs bytes.Buffer
+		for _, record := range handler.Records() {
+			logs.WriteString(record.Message)
+			record.Attrs(func(attr slog.Attr) bool {
+				logs.WriteString(attr.Value.String())
+				return true
+			})
+		}
+		if strings.Contains(res.Body.String(), marker) || strings.Contains(logs.String(), marker) {
+			t.Fatal("secret-like overlay value leaked through HTTP response or logs")
+		}
+	})
+}
+
+func TestServeHTTPMissingYAMLFileReturnsNotFound(t *testing.T) {
+	root := t.TempDir()
+	srv := newYAMLTestServer(root, nil, discardLogger())
+	req := httptest.NewRequest(http.MethodGet, "/configs/missing.yaml", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	res := httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != http.StatusNotFound || res.Body.String() != "not found\n" {
+		t.Fatalf("response = (%d, %q), want 404", res.Code, res.Body.String())
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -428,6 +553,27 @@ func newTestServer(root string) *Server {
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())
 	return New(Config{Token: "test-token"}, fakeRepo{roots: map[string]string{"configs": root}}, fakeVault{value: map[string]any{}}, registry, discardLogger())
+}
+
+func newYAMLTestServer(root string, overlay *yaml.Node, logger *slog.Logger) *Server {
+	registry := render.NewRegistry()
+	registry.Register(render.NewYAMLRenderer())
+	return New(
+		Config{Token: "test-token"},
+		fakeRepo{roots: map[string]string{"configs": root}},
+		fakeOverlayVault{node: overlay},
+		registry,
+		logger,
+	)
+}
+
+func parseYAMLTestNode(t *testing.T, body string) *yaml.Node {
+	t.Helper()
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(body), &node); err != nil {
+		t.Fatal(err)
+	}
+	return &node
 }
 
 func writeTestFile(t *testing.T, root, relPath, content string) {

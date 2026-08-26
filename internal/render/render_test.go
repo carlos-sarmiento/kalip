@@ -171,17 +171,19 @@ func TestRegistryMatchCaseFoldingForJSONRenderer(t *testing.T) {
 // --- Real renderer integration (JSONRenderer + JsonnetRenderer) ---
 
 func TestRegistryRealRenderersNoOverlap(t *testing.T) {
-	// Registering both real renderers must not panic — their extensions are
-	// disjoint (.json vs .jsonnet) and JSONRenderer declares extensions.
+	// Registering all real renderers must not panic because their extensions
+	// are disjoint.
 	reg := NewRegistry()
 	reg.Register(NewJSONRenderer())
 	reg.Register(NewJsonnetRenderer()) // does not implement RendererExtensions; accepted
+	reg.Register(NewYAMLRenderer())
 }
 
 func TestRegistryRealRenderersMatchRouting(t *testing.T) {
 	reg := NewRegistry()
 	reg.Register(NewJSONRenderer())
 	reg.Register(NewJsonnetRenderer())
+	reg.Register(NewYAMLRenderer())
 
 	json, err := reg.Match("config.json")
 	if err != nil || json.Name() != "json" {
@@ -193,8 +195,13 @@ func TestRegistryRealRenderersMatchRouting(t *testing.T) {
 		t.Errorf("Match(config.jsonnet): got (%v, %v), want jsonnet renderer", jn, err)
 	}
 
-	_, err = reg.Match("config.yaml")
-	if err == nil {
-		t.Error("Match(config.yaml): expected error for unregistered extension")
+	yamlRenderer, err := reg.Match("config.yaml")
+	if err != nil || yamlRenderer.Name() != "yaml" {
+		t.Errorf("Match(config.yaml): got (%v, %v), want yaml renderer", yamlRenderer, err)
+	}
+
+	ymlRenderer, err := reg.Match("config.YML")
+	if err != nil || ymlRenderer.Name() != "yaml" {
+		t.Errorf("Match(config.YML): got (%v, %v), want yaml renderer", ymlRenderer, err)
 	}
 }

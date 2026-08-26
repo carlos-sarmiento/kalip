@@ -102,6 +102,7 @@ func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger)
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())
 	registry.Register(render.NewJsonnetRenderer())
+	registry.Register(render.NewYAMLRenderer())
 
 	handler := server.New(server.Config{
 		Token: cfg.Token,

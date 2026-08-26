@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestRunRenderCommandReadsSOPSAgeKeyFromStdin(t *testing.T) {
@@ -161,6 +163,83 @@ func TestRunRenderCommandWithRealSOPS(t *testing.T) {
 	}
 	if got["public"] != true || got["secret"] != "real-sops-secret" {
 		t.Fatalf("rendered body = %#v, want real SOPS-decrypted secret", got)
+	}
+}
+
+func TestRunRenderCommandRendersYAMLWithSiblingOverlayAndStdinAgeKey(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub sops shell script requires a POSIX shell")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "service.yaml"), []byte("database:\n  host: public.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "service.secrets.sops.yaml"), []byte("ciphertext"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+if [ "${SOPS_AGE_KEY:-}" != "cli-age-key" ]; then exit 41; fi
+if [ -n "${SOPS_AGE_KEY_FILE:-}" ]; then exit 42; fi
+printf '%s' '{"database":{"credential":"injected-placeholder"}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "sops"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SOPS_AGE_KEY", "inherited-wrong-key")
+	t.Setenv("SOPS_AGE_KEY_FILE", "/inherited/wrong/key-file")
+
+	var stdout, stderr bytes.Buffer
+	err := runRenderCommand(context.Background(), []string{
+		"--repo-root", root,
+		"--sops-age-key-file", "-",
+		"service.yaml",
+	}, strings.NewReader("cli-age-key\n"), &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("runRenderCommand error: %v; stderr=%s", err, stderr.String())
+	}
+	var got map[string]any
+	if err := yaml.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("rendered body is not YAML: %v\n%s", err, stdout.Bytes())
+	}
+	database := got["database"].(map[string]any)
+	if database["host"] != "public.example" || database["credential"] != "injected-placeholder" {
+		t.Fatalf("database = %#v", database)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestRunRenderCommandYAMLFailureRedactsSOPSOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub sops shell script requires a POSIX shell")
+	}
+	const stdoutMarker = "CLI_STDOUT_SENSITIVE_MARKER"
+	const stderrMarker = "CLI_STDERR_SENSITIVE_MARKER"
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "service.yaml"), []byte("public: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "service.secrets.sops.json"), []byte("ciphertext"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s' '" + stdoutMarker + "'\nprintf '%s' '" + stderrMarker + "' >&2\nexit 9\n"
+	if err := os.WriteFile(filepath.Join(binDir, "sops"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var stdout, stderr bytes.Buffer
+	err := runRenderCommand(context.Background(), []string{"--repo-root", root, "service.yaml"}, strings.NewReader(""), &stdout, &stderr)
+	if err == nil {
+		t.Fatal("expected render error")
+	}
+	combined := err.Error() + stderr.String() + stdout.String()
+	if strings.Contains(combined, stdoutMarker) || strings.Contains(combined, stderrMarker) {
+		t.Fatal("CLI render leaked SOPS output")
 	}
 }
 

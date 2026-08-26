@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Request struct {
@@ -12,11 +14,19 @@ type Request struct {
 	AbsPath             string
 	Vault               any
 	ModuleSecrets       ModuleSecretsLoader
+	SecretOverlays      SecretOverlayLoader
 	ExcludedImportPaths []string
 }
 
 type ModuleSecretsLoader interface {
 	LoadModuleSecrets(context.Context, string) (any, string, error)
+}
+
+// SecretOverlayLoader loads an optional file-specific sibling secret overlay.
+// The returned node is parsed from SOPS JSON output and therefore contains
+// plain JSON-compatible data rather than renderer directives.
+type SecretOverlayLoader interface {
+	LoadSecretOverlay(context.Context, string) (*yaml.Node, string, error)
 }
 
 type Response struct {

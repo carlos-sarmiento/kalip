@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestFindPrefersFileSpecificVault(t *testing.T) {
@@ -83,6 +85,85 @@ func TestFindModuleSecretsFallsBackToStemFilename(t *testing.T) {
 	}
 	if got != filepath.Join(root, "app.secrets.sops.json") {
 		t.Fatalf("module secrets = %q, want stem filename secrets", got)
+	}
+}
+
+func TestFindSecretOverlaySupportsCanonicalAndInteroperableNames(t *testing.T) {
+	for _, extension := range []string{"yaml", "yml", "json"} {
+		t.Run(extension, func(t *testing.T) {
+			root := t.TempDir()
+			target := filepath.Join(root, "service.yaml")
+			writeFile(t, target, "public: true")
+			want := filepath.Join(root, "service.secrets.sops."+extension)
+			writeFile(t, want, "ciphertext")
+
+			loader := NewSOPSLoader(nil)
+			got, ok, err := loader.findSecretOverlay(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok || got != want {
+				t.Fatalf("findSecretOverlay = (%q, %v), want (%q, true)", got, ok, want)
+			}
+		})
+	}
+}
+
+func TestFindSecretOverlayRejectsAmbiguousCandidates(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "service.yml")
+	writeFile(t, target, "public: true")
+	writeFile(t, filepath.Join(root, "service.secrets.sops.yaml"), "ciphertext")
+	writeFile(t, filepath.Join(root, "service.secrets.sops.json"), "ciphertext")
+
+	loader := NewSOPSLoader(nil)
+	path, ok, err := loader.findSecretOverlay(target)
+	if err == nil || !strings.Contains(err.Error(), "ambiguous secret overlay") {
+		t.Fatalf("err = %v, want ambiguity error", err)
+	}
+	if path != "" || ok {
+		t.Fatalf("ambiguous lookup = (%q, %v), want empty result", path, ok)
+	}
+}
+
+func TestFindSecretOverlayIgnoresSymlinkCandidate(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "service.yaml")
+	writeFile(t, target, "public: true")
+	outside := filepath.Join(t.TempDir(), "service.secrets.sops.yaml")
+	writeFile(t, outside, "ciphertext")
+	if err := os.Symlink(outside, filepath.Join(root, "service.secrets.sops.yaml")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	loader := NewSOPSLoader(nil)
+	_, ok, err := loader.findSecretOverlay(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("expected symlinked overlay to be ignored")
+	}
+}
+
+func TestFindSecretOverlayResolvesCandidateInsideRealTargetDirectory(t *testing.T) {
+	realRoot := t.TempDir()
+	linkedRoot := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	target := filepath.Join(linkedRoot, "service.yaml")
+	writeFile(t, filepath.Join(realRoot, "service.yaml"), "public: true")
+	want := filepath.Join(realRoot, "service.secrets.sops.yaml")
+	writeFile(t, want, "ciphertext")
+
+	loader := NewSOPSLoader(nil)
+	got, ok, err := loader.findSecretOverlay(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != want {
+		t.Fatalf("findSecretOverlay = (%q, %v), want contained path %q", got, ok, want)
 	}
 }
 
@@ -208,6 +289,16 @@ func vaultFixture(t *testing.T) (targetPath, vaultPath string) {
 	vaultPath = filepath.Join(root, "app.sops.json")
 	writeFile(t, vaultPath, `{"ciphertext":"irrelevant to the stub"}`)
 	return targetPath, vaultPath
+}
+
+func secretOverlayFixture(t *testing.T) (targetPath, overlayPath string) {
+	t.Helper()
+	root := t.TempDir()
+	targetPath = filepath.Join(root, "service.yaml")
+	writeFile(t, targetPath, "public: true")
+	overlayPath = filepath.Join(root, "service.secrets.sops.yaml")
+	writeFile(t, overlayPath, "ciphertext")
+	return targetPath, overlayPath
 }
 
 func TestLoadDecryptsAndParses(t *testing.T) {
@@ -399,6 +490,127 @@ func TestLoadModuleSecretsAcceptsObject(t *testing.T) {
 	}
 	if !reflect.DeepEqual(value, map[string]any{"token": "secret"}) {
 		t.Fatalf("value = %#v", value)
+	}
+}
+
+func TestLoadSecretOverlayMissingDoesNotInvokeSOPS(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	root := t.TempDir()
+	target := filepath.Join(root, "service.yaml")
+	writeFile(t, target, "public: true")
+
+	loader := NewSOPSLoader(nil)
+	node, path, err := loader.LoadSecretOverlay(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node != nil || path != "" {
+		t.Fatalf("missing overlay = (%v, %q), want (nil, empty)", node, path)
+	}
+}
+
+func TestLoadSecretOverlayDecryptsOrderedTypedJSON(t *testing.T) {
+	stubSops(t, `printf '%s' '{"first":1,"second":[true,null,2.5],"third":"value"}'`)
+	target, overlayPath := secretOverlayFixture(t)
+
+	loader := NewSOPSLoader(nil)
+	document, path, err := loader.LoadSecretOverlay(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != overlayPath {
+		t.Fatalf("path = %q, want %q", path, overlayPath)
+	}
+	if document == nil || document.Kind != yaml.DocumentNode || len(document.Content) != 1 {
+		t.Fatalf("document = %#v", document)
+	}
+	root := document.Content[0]
+	if root.Kind != yaml.MappingNode || len(root.Content) != 6 {
+		t.Fatalf("root = %#v", root)
+	}
+	if root.Content[0].Value != "first" || root.Content[2].Value != "second" || root.Content[4].Value != "third" {
+		t.Fatalf("mapping order = %q, %q, %q", root.Content[0].Value, root.Content[2].Value, root.Content[4].Value)
+	}
+	if root.Content[1].ShortTag() != "!!int" || root.Content[3].Content[0].ShortTag() != "!!bool" || root.Content[3].Content[1].ShortTag() != "!!null" || root.Content[3].Content[2].ShortTag() != "!!float" {
+		t.Fatal("overlay scalar tags were not preserved as JSON types")
+	}
+}
+
+func TestLoadSecretOverlayRejectsMalformedDuplicateAndYAMLOnlyOutput(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		output string
+	}{
+		{name: "malformed", output: `{"unterminated"`},
+		{name: "duplicate", output: `{"value":1,"value":2}`},
+		{name: "yaml-only", output: "value: !custom tagged"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stubSops(t, `printf '%s' '`+test.output+`'`)
+			target, _ := secretOverlayFixture(t)
+			loader := NewSOPSLoader(nil)
+			_, path, err := loader.LoadSecretOverlay(context.Background(), target)
+			if err == nil {
+				t.Fatal("expected parse error")
+			}
+			if path == "" {
+				t.Fatal("expected overlay path alongside parse error")
+			}
+			if !strings.Contains(err.Error(), "invalid JSON data (details withheld)") {
+				t.Fatalf("err = %v, want redacted JSON error", err)
+			}
+			if strings.Contains(err.Error(), test.output) {
+				t.Fatalf("error leaked decrypted output: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadSecretOverlayRedactsProcessOutput(t *testing.T) {
+	const stdoutMarker = "OVERLAY_STDOUT_PLAINTEXT_MARKER"
+	const stderrMarker = "OVERLAY_STDERR_SECRET_MARKER"
+	stubSops(t, `printf '%s' '`+stdoutMarker+`'; printf '%s' '`+stderrMarker+`' >&2; exit 7`)
+	target, _ := secretOverlayFixture(t)
+
+	loader := NewSOPSLoader(nil)
+	_, _, err := loader.LoadSecretOverlay(context.Background(), target)
+	if err == nil {
+		t.Fatal("expected decrypt error")
+	}
+	if strings.Contains(err.Error(), stdoutMarker) || strings.Contains(err.Error(), stderrMarker) {
+		t.Fatalf("error leaked sops output: %v", err)
+	}
+}
+
+func TestLoadSecretOverlayEnforcesOutputLimit(t *testing.T) {
+	stubSops(t, `printf '{"key":"'; i=0; while [ $i -lt 200 ]; do printf 'a'; i=$((i+1)); done; printf '"}'`)
+	target, _ := secretOverlayFixture(t)
+	loader := NewSOPSLoader(nil)
+	loader.maxOutput = 64
+
+	_, _, err := loader.LoadSecretOverlay(context.Background(), target)
+	if err == nil || !strings.Contains(err.Error(), "exceeds 64 byte limit") {
+		t.Fatalf("err = %v, want output limit error", err)
+	}
+	if strings.Contains(err.Error(), "aaaa") {
+		t.Fatalf("output limit error leaked decrypted data: %v", err)
+	}
+}
+
+func TestLoadSecretOverlayContextCancellationIsRedacted(t *testing.T) {
+	const marker = "OVERLAY_PARTIAL_SECRET_MARKER"
+	stubSops(t, `printf '%s' '`+marker+`'; exec sleep 30`)
+	target, _ := secretOverlayFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	loader := NewSOPSLoader(nil)
+	_, _, err := loader.LoadSecretOverlay(ctx, target)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context deadline", err)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("cancellation error leaked partial output: %v", err)
 	}
 }
 

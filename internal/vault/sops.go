@@ -38,10 +38,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/carlos-sarmiento/kalip/internal/pathsafe"
+	"gopkg.in/yaml.v3"
 )
 
 type Loader interface {
@@ -51,6 +53,14 @@ type Loader interface {
 // defaultMaxDecryptedOutput caps how many bytes of decrypted sops output are
 // buffered per request, bounding memory use for attacker-influenceable repos.
 const defaultMaxDecryptedOutput int64 = 8 << 20 // 8 MiB
+
+// Secret-overlay JSON is decoded recursively into a YAML node tree. These
+// bounds mirror the YAML renderer so hostile decrypted input cannot exhaust
+// the stack or allocate an unbounded number of nodes before rendering starts.
+const (
+	maxSecretOverlayDepth = 500
+	maxSecretOverlayNodes = 100_000
+)
 
 // sopsWaitDelay bounds how long we wait for the stdout/stderr pipes to drain
 // after the context is cancelled and sops is killed, so a wedged child can
@@ -111,6 +121,39 @@ func (l SOPSLoader) LoadModuleSecrets(ctx context.Context, targetPath string) (a
 			loadedPath, jsonTypeName(value))
 	}
 	return value, loadedPath, nil
+}
+
+// LoadSecretOverlay loads the optional file-specific sibling overlay for a
+// YAML render target. Unlike Load, it never considers configured directory
+// vault names, and unlike LoadModuleSecrets it accepts the YAML, YML, and JSON
+// SOPS sibling spellings defined by the YAML renderer contract.
+func (l SOPSLoader) LoadSecretOverlay(ctx context.Context, targetPath string) (*yaml.Node, string, error) {
+	overlayPath, ok, err := l.findSecretOverlay(targetPath)
+	if err != nil {
+		return nil, "", err
+	}
+	if !ok {
+		return nil, "", nil
+	}
+	if l.sopsErr != nil {
+		return nil, overlayPath, fmt.Errorf("locate sops binary: %w", l.sopsErr)
+	}
+
+	output, err := l.decrypt(ctx, overlayPath)
+	if err != nil {
+		return nil, overlayPath, err
+	}
+	if len(bytes.TrimSpace(output)) == 0 {
+		return nil, overlayPath, fmt.Errorf("decrypt secret overlay %s: sops succeeded but produced no output", overlayPath)
+	}
+
+	node, err := decodeSecretOverlayJSON(output)
+	if err != nil {
+		// JSON decoder errors can quote input fragments. The decrypted document
+		// is secret-bearing, so only surface a fixed redacted category.
+		return nil, overlayPath, fmt.Errorf("parse decrypted secret overlay JSON %s: invalid JSON data (details withheld)", overlayPath)
+	}
+	return node, overlayPath, nil
 }
 
 func (l SOPSLoader) loadPath(ctx context.Context, vaultPath string, ok bool, findErr error) (any, string, error) {
@@ -271,6 +314,20 @@ func (l SOPSLoader) findModuleSecrets(targetPath string) (string, bool, error) {
 	return findVaultCandidate(dir, candidates)
 }
 
+func (l SOPSLoader) findSecretOverlay(targetPath string) (string, bool, error) {
+	dir, base, _, err := vaultTarget(targetPath)
+	if err != nil {
+		return "", false, err
+	}
+
+	candidates := []string{
+		filepath.Join(dir, base+".secrets.sops.yaml"),
+		filepath.Join(dir, base+".secrets.sops.yml"),
+		filepath.Join(dir, base+".secrets.sops.json"),
+	}
+	return findUniqueVaultCandidate(dir, candidates)
+}
+
 func vaultTarget(targetPath string) (dir string, base string, filename string, err error) {
 	dir, err = filepath.Abs(filepath.Dir(targetPath))
 	if err != nil {
@@ -297,37 +354,181 @@ func findVaultCandidate(dir string, candidates []string) (string, bool, error) {
 		}
 		seen[candidate] = struct{}{}
 
-		candidate, err := filepath.Abs(candidate)
+		validated, ok, err := validateVaultCandidate(dir, candidate)
 		if err != nil {
-			return "", false, fmt.Errorf("resolve vault candidate %s: %w", candidate, err)
+			return "", false, err
 		}
-		if !pathsafe.Within(dir, candidate) {
-			continue
-		}
-
-		info, err := os.Lstat(candidate)
-		switch {
-		case err == nil && info.Mode()&os.ModeSymlink != 0:
-			continue
-		case err == nil && !info.IsDir():
-			resolved, err := filepath.EvalSymlinks(candidate)
-			if err != nil {
-				return "", false, fmt.Errorf("resolve vault candidate symlinks %s: %w", candidate, err)
-			}
-			if !pathsafe.Within(dir, resolved) {
-				continue
-			}
-			return candidate, true, nil
-		case err == nil && info.IsDir():
-			continue
-		case os.IsNotExist(err):
-			continue
-		case err != nil:
-			return "", false, fmt.Errorf("inspect vault candidate %s: %w", candidate, err)
+		if ok {
+			return validated, true, nil
 		}
 	}
 
 	return "", false, nil
+}
+
+// findUniqueVaultCandidate checks every distinct candidate and rejects
+// ambiguity. It is intentionally separate from findVaultCandidate: generic
+// vault and Jsonnet module-secret lookup retain their established ordered
+// first-match behavior, while YAML overlays fail closed when multiple sibling
+// formats coexist.
+func findUniqueVaultCandidate(dir string, candidates []string) (string, bool, error) {
+	seen := map[string]struct{}{}
+	found := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if _, exists := seen[candidate]; exists {
+			continue
+		}
+		seen[candidate] = struct{}{}
+
+		validated, ok, err := validateVaultCandidate(dir, candidate)
+		if err != nil {
+			return "", false, err
+		}
+		if ok {
+			found = append(found, validated)
+		}
+	}
+
+	switch len(found) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return found[0], true, nil
+	default:
+		return "", false, fmt.Errorf("ambiguous secret overlay: found %d sibling candidates", len(found))
+	}
+}
+
+func validateVaultCandidate(dir, candidate string) (string, bool, error) {
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve vault candidate %s: %w", candidate, err)
+	}
+	if !pathsafe.Within(dir, absCandidate) {
+		return "", false, nil
+	}
+
+	info, err := os.Lstat(absCandidate)
+	switch {
+	case err == nil && info.Mode()&os.ModeSymlink != 0:
+		return "", false, nil
+	case err == nil && !info.IsDir():
+		resolved, err := filepath.EvalSymlinks(absCandidate)
+		if err != nil {
+			return "", false, fmt.Errorf("resolve vault candidate symlinks %s: %w", absCandidate, err)
+		}
+		if !pathsafe.Within(dir, resolved) {
+			return "", false, nil
+		}
+		return absCandidate, true, nil
+	case err == nil && info.IsDir():
+		return "", false, nil
+	case os.IsNotExist(err):
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("inspect vault candidate %s: %w", absCandidate, err)
+	}
+}
+
+func decodeSecretOverlayJSON(body []byte) (*yaml.Node, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	nodeCount := 0
+	content, err := decodeSecretOverlayValue(decoder, 0, &nodeCount)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New("multiple JSON values")
+		}
+		return nil, err
+	}
+	return &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{content}}, nil
+}
+
+func decodeSecretOverlayValue(decoder *json.Decoder, depth int, nodeCount *int) (*yaml.Node, error) {
+	if depth > maxSecretOverlayDepth {
+		return nil, errors.New("secret overlay nesting depth exceeded")
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	(*nodeCount)++
+	if *nodeCount > maxSecretOverlayNodes {
+		return nil, errors.New("secret overlay node count exceeded")
+	}
+
+	switch value := token.(type) {
+	case json.Delim:
+		switch value {
+		case '{':
+			node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			seen := map[string]struct{}{}
+			for decoder.More() {
+				keyToken, err := decoder.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return nil, errors.New("JSON object key is not a string")
+				}
+				if _, duplicate := seen[key]; duplicate {
+					return nil, errors.New("duplicate JSON object key")
+				}
+				seen[key] = struct{}{}
+				(*nodeCount)++
+				if *nodeCount > maxSecretOverlayNodes {
+					return nil, errors.New("secret overlay node count exceeded")
+				}
+				child, err := decodeSecretOverlayValue(decoder, depth+1, nodeCount)
+				if err != nil {
+					return nil, err
+				}
+				node.Content = append(node.Content,
+					&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+					child,
+				)
+			}
+			closing, err := decoder.Token()
+			if err != nil || closing != json.Delim('}') {
+				return nil, errors.New("unterminated JSON object")
+			}
+			return node, nil
+		case '[':
+			node := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			for decoder.More() {
+				child, err := decodeSecretOverlayValue(decoder, depth+1, nodeCount)
+				if err != nil {
+					return nil, err
+				}
+				node.Content = append(node.Content, child)
+			}
+			closing, err := decoder.Token()
+			if err != nil || closing != json.Delim(']') {
+				return nil, errors.New("unterminated JSON array")
+			}
+			return node, nil
+		default:
+			return nil, errors.New("unexpected JSON delimiter")
+		}
+	case string:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value}, nil
+	case json.Number:
+		tag := "!!int"
+		if strings.ContainsAny(value.String(), ".eE") {
+			tag = "!!float"
+		}
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: tag, Value: value.String()}, nil
+	case bool:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(value)}, nil
+	case nil:
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}, nil
+	default:
+		return nil, fmt.Errorf("unsupported JSON token type %T", token)
+	}
 }
 
 func validateVaultName(name string) error {

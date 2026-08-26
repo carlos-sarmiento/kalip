@@ -143,7 +143,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if loader, ok := s.vault.(render.ModuleSecretsLoader); ok {
 		moduleSecrets = loader
 	}
-	resp, err := renderer.Render(ctx, render.Request{RepoRoot: repoRoot, RelPath: relPath, AbsPath: absPath, Vault: vaultValue, ModuleSecrets: moduleSecrets})
+	var secretOverlays render.SecretOverlayLoader
+	if loader, ok := s.vault.(render.SecretOverlayLoader); ok {
+		secretOverlays = loader
+	}
+	resp, err := renderer.Render(ctx, render.Request{
+		RepoRoot:       repoRoot,
+		RelPath:        relPath,
+		AbsPath:        absPath,
+		Vault:          vaultValue,
+		ModuleSecrets:  moduleSecrets,
+		SecretOverlays: secretOverlays,
+	})
 	if err != nil {
 		status = http.StatusInternalServerError
 		http.Error(w, "failed to render file", status)

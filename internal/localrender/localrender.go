@@ -1,5 +1,5 @@
 // Package localrender renders files directly from a local repository checkout
-// while using the same registry, SOPS loader, and Jsonnet renderer as the HTTP
+// while using the same registry, SOPS loader, and renderers as the HTTP
 // service.
 package localrender
 
@@ -35,6 +35,7 @@ func Render(ctx context.Context, opts Options) (render.Response, error) {
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())
 	registry.Register(render.NewJsonnetRenderer())
+	registry.Register(render.NewYAMLRenderer())
 
 	renderer, err := registry.Match(relPath)
 	if err != nil {
@@ -64,6 +65,7 @@ func Render(ctx context.Context, opts Options) (render.Response, error) {
 		AbsPath:             absPath,
 		Vault:               vaultValue,
 		ModuleSecrets:       loader,
+		SecretOverlays:      loader,
 		ExcludedImportPaths: opts.ExcludedImportPaths,
 	})
 	if err != nil {
