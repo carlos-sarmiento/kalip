@@ -55,6 +55,87 @@ func TestLoadRequiresToken(t *testing.T) {
 	}
 }
 
+func TestLoadReadsPathScopedCredentialsFromEnvironment(t *testing.T) {
+	t.Setenv("KALIP_TOKEN", "")
+	t.Setenv("KALIP_EXAMPLE_MCP_TOKEN", "example-config-token")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := []byte(`credentials:
+  example-mcp:
+    tokenEnv: KALIP_EXAMPLE_MCP_TOKEN
+    paths:
+      - /agents/example-mcp/config.yaml
+repositories:
+  agents:
+    url: ssh://git@example.com/org/configs.git
+`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := cfg.Credentials["example-mcp"]
+	if credential.Token != "example-config-token" {
+		t.Fatalf("credential token = %q", credential.Token)
+	}
+	if len(credential.Paths) != 1 || credential.Paths[0] != "/agents/example-mcp/config.yaml" {
+		t.Fatalf("credential paths = %#v", credential.Paths)
+	}
+}
+
+func TestLoadRequiresScopedCredentialEnvironmentVariable(t *testing.T) {
+	t.Setenv("KALIP_TOKEN", "legacy-token")
+	t.Setenv("KALIP_EXAMPLE_MCP_TOKEN", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := []byte(`credentials:
+  example-mcp:
+    tokenEnv: KALIP_EXAMPLE_MCP_TOKEN
+    paths:
+      - /agents/example-mcp/config.yaml
+repositories:
+  agents:
+    url: ssh://git@example.com/org/configs.git
+`)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "KALIP_EXAMPLE_MCP_TOKEN is required") {
+		t.Fatalf("error = %v, want missing scoped token error", err)
+	}
+}
+
+func TestValidateRejectsUnsafeCredentialPaths(t *testing.T) {
+	for _, scope := range []string{"", "agents/config.yaml", "/", "/agents/../private", "/agents//config.yaml"} {
+		cfg := baseConfig("configs", RepositoryConfig{URL: "ssh://git@example.com/org/repo.git"})
+		cfg.Token = ""
+		cfg.Credentials = map[string]CredentialConfig{
+			"client": {TokenEnv: "KALIP_CLIENT_TOKEN", Token: "secret", Paths: []string{scope}},
+		}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate with credential path %q = nil, want error", scope)
+		}
+	}
+}
+
+func TestValidateAcceptsExactAndPrefixCredentialPaths(t *testing.T) {
+	cfg := baseConfig("configs", RepositoryConfig{URL: "ssh://git@example.com/org/repo.git"})
+	cfg.Token = ""
+	cfg.Credentials = map[string]CredentialConfig{
+		"client": {
+			TokenEnv: "KALIP_CLIENT_TOKEN",
+			Token:    "secret",
+			Paths:    []string{"/agents/service/config.yaml", "/agents/demo-app/"},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate = %v, want nil", err)
+	}
+}
+
 func TestLoadRejectsUnsafeVaultNames(t *testing.T) {
 	t.Setenv("KALIP_TOKEN", "secret-token")
 	path := filepath.Join(t.TempDir(), "config.yaml")

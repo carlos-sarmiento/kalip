@@ -7,6 +7,18 @@ vaultNames:
   - secrets.sops.json
   - secrets.sops.yaml
   - secrets.sops.yml
+# Bearer token values stay in environment variables. Paths ending in "/" are
+# subtree prefixes; other paths are exact matches. If this map is omitted,
+# KALIP_TOKEN is accepted globally for backwards compatibility.
+credentials:
+  demo-app:
+    tokenEnv: KALIP_DEMO_APP_TOKEN
+    paths:
+      - /configs/demo-app/
+  example-mcp:
+    tokenEnv: KALIP_EXAMPLE_MCP_TOKEN
+    paths:
+      - /configs/example-mcp/config.yaml
 repositories:
   # Repository names are used verbatim as a directory component under
   # <workDir>/repos/<name>, so they must match ^[A-Za-z0-9][A-Za-z0-9._-]*$,

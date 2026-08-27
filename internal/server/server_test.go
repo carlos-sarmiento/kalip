@@ -282,6 +282,76 @@ func TestAuthorizedNoHeader(t *testing.T) {
 	}
 }
 
+func TestScopedCredentialAuthorizesExactPathOnly(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "config.json", `{}`)
+	writeTestFile(t, root, "other.json", `{}`)
+	srv := newScopedTestServer(root, []Credential{{
+		Token: "exact-token",
+		Paths: []string{"/configs/config.json"},
+	}})
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{path: "/configs/config.json", want: http.StatusOK},
+		{path: "/configs/other.json", want: http.StatusUnauthorized},
+		{path: "/configs/config.json/child", want: http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer exact-token")
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		if res.Code != tc.want {
+			t.Errorf("path %q status = %d, want %d", tc.path, res.Code, tc.want)
+		}
+	}
+}
+
+func TestScopedCredentialAuthorizesPrefixWithoutSiblingPrefixCollision(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "demo-app/service/config.json", `{}`)
+	writeTestFile(t, root, "demo-app-private/config.json", `{}`)
+	srv := newScopedTestServer(root, []Credential{{
+		Token: "prefix-token",
+		Paths: []string{"/configs/demo-app/"},
+	}})
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{path: "/configs/demo-app/service/config.json", want: http.StatusOK},
+		{path: "/configs/demo-app-private/config.json", want: http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer prefix-token")
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		if res.Code != tc.want {
+			t.Errorf("path %q status = %d, want %d", tc.path, res.Code, tc.want)
+		}
+	}
+}
+
+func TestScopedCredentialRejectsTokenAssignedToDifferentPath(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "service-a.json", `{}`)
+	writeTestFile(t, root, "service-b.json", `{}`)
+	srv := newScopedTestServer(root, []Credential{
+		{Token: "token-a", Paths: []string{"/configs/service-a.json"}},
+		{Token: "token-b", Paths: []string{"/configs/service-b.json"}},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/configs/service-b.json", nil)
+	req.Header.Set("Authorization", "Bearer token-a")
+	res := httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", res.Code, http.StatusUnauthorized)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Auth-failure Warn log with remote address
 // ---------------------------------------------------------------------------
@@ -553,6 +623,18 @@ func newTestServer(root string) *Server {
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())
 	return New(Config{Token: "test-token"}, fakeRepo{roots: map[string]string{"configs": root}}, fakeVault{value: map[string]any{}}, registry, discardLogger())
+}
+
+func newScopedTestServer(root string, credentials []Credential) *Server {
+	registry := render.NewRegistry()
+	registry.Register(render.NewJSONRenderer())
+	return New(
+		Config{Credentials: credentials},
+		fakeRepo{roots: map[string]string{"configs": root}},
+		fakeVault{value: map[string]any{}},
+		registry,
+		discardLogger(),
+	)
 }
 
 func newYAMLTestServer(root string, overlay *yaml.Node, logger *slog.Logger) *Server {

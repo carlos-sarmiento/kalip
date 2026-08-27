@@ -22,7 +22,13 @@ import (
 )
 
 type Config struct {
+	Token       string
+	Credentials []Credential
+}
+
+type Credential struct {
 	Token string
+	Paths []string
 }
 
 type Server struct {
@@ -58,19 +64,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.authorized(r) {
+	repoName, relPath, err := cleanRequestPath(r.URL)
+	if err != nil {
+		status = http.StatusBadRequest
+		http.Error(w, err.Error(), status)
+		return
+	}
+	requestPath := "/" + repoName + "/" + relPath
+
+	if !s.authorized(r, requestPath) {
 		// Emit a distinct Warn-level log on auth failure including the
 		// client remote address. The provided token is never logged.
 		s.logger.Warn("auth failed", "remote_addr", r.RemoteAddr, "method", r.Method, "path", r.URL.Path)
 		status = http.StatusUnauthorized
 		http.Error(w, "unauthorized", status)
-		return
-	}
-
-	repoName, relPath, err := cleanRequestPath(r.URL)
-	if err != nil {
-		status = http.StatusBadRequest
-		http.Error(w, err.Error(), status)
 		return
 	}
 
@@ -184,7 +191,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // comparison, ensuring ConstantTimeCompare operates on fixed-size 32-byte
 // digests and neither the length nor the raw value of the configured secret
 // leaks via timing.
-func (s *Server) authorized(r *http.Request) bool {
+func (s *Server) authorized(r *http.Request, requestPath string) bool {
 	header := r.Header.Get("Authorization")
 	const prefix = "Bearer "
 	if !strings.HasPrefix(header, prefix) {
@@ -194,9 +201,36 @@ func (s *Server) authorized(r *http.Request) bool {
 	if provided == "" {
 		return false
 	}
+	if len(s.cfg.Credentials) == 0 {
+		return tokensEqual(provided, s.cfg.Token)
+	}
+	for _, credential := range s.cfg.Credentials {
+		if credentialAuthorizesPath(credential.Paths, requestPath) && tokensEqual(provided, credential.Token) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokensEqual(provided, configured string) bool {
 	providedHash := sha256.Sum256([]byte(provided))
-	configuredHash := sha256.Sum256([]byte(s.cfg.Token))
+	configuredHash := sha256.Sum256([]byte(configured))
 	return subtle.ConstantTimeCompare(providedHash[:], configuredHash[:]) == 1
+}
+
+func credentialAuthorizesPath(scopes []string, requestPath string) bool {
+	for _, scope := range scopes {
+		if strings.HasSuffix(scope, "/") {
+			if strings.HasPrefix(requestPath, scope) {
+				return true
+			}
+			continue
+		}
+		if requestPath == scope {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanRequestPath(u *url.URL) (string, string, error) {

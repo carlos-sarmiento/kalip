@@ -103,9 +103,17 @@ func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger)
 	registry.Register(render.NewJSONRenderer())
 	registry.Register(render.NewJsonnetRenderer())
 	registry.Register(render.NewYAMLRenderer())
+	credentials := make([]server.Credential, 0, len(cfg.Credentials))
+	for _, credential := range cfg.Credentials {
+		credentials = append(credentials, server.Credential{
+			Token: credential.Token,
+			Paths: append([]string(nil), credential.Paths...),
+		})
+	}
 
 	handler := server.New(server.Config{
-		Token: cfg.Token,
+		Token:       cfg.Token,
+		Credentials: credentials,
 	}, repoStore, vault.NewSOPSLoader(cfg.VaultNames), registry, logger)
 
 	// WriteTimeout is set to the 30 s render budget plus a generous 60 s

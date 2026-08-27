@@ -19,7 +19,7 @@ expected to sit behind a reverse proxy.
 
 ```text
 GET /<repo-name>/path/in/repo/file.jsonnet
-  -> require Authorization: Bearer <KALIP_TOKEN>
+  -> require a bearer credential authorized for the canonical request path
   -> map <repo-name> through config.yaml
   -> clone/update that Git repository
   -> resolve the remaining path inside the checkout
@@ -34,15 +34,24 @@ GET /<repo-name>/path/in/repo/file.jsonnet
 Kalip is configured with a YAML file. The default path is
 `/etc/kalip/config.yaml`; override it with `-config /path/to/config.yaml`.
 
-The bearer token is the only environment-variable exception:
-
-- `KALIP_TOKEN` — required. Bearer token required for file requests.
+Bearer secrets are loaded from environment variables. New deployments should
+define path-scoped `credentials` in YAML. `KALIP_TOKEN` remains a legacy global
+fallback only when the `credentials` map is absent or empty.
 
 Example `config.yaml`:
 
 ```yaml
 addr: ":8080"
 workDir: /var/lib/kalip
+credentials:
+  demo-app:
+    tokenEnv: KALIP_DEMO_APP_TOKEN
+    paths:
+      - /configs/demo-app/
+  example-mcp:
+    tokenEnv: KALIP_EXAMPLE_MCP_TOKEN
+    paths:
+      - /configs/example-mcp/config.yaml
 repositories:
   configs:
     url: ssh://git@example.com/org/configs.git
@@ -62,6 +71,15 @@ Fields:
 - `vaultNames` — optional adjacent vault filenames. Defaults to:
   `vault.sops.json`, `vault.sops.yaml`, `vault.sops.yml`, `secrets.sops.json`,
   `secrets.sops.yaml`, `secrets.sops.yml` (see `config.example.yaml`).
+- `credentials` — optional map of named path-scoped bearer credentials. When
+  present, every entry requires:
+  - `tokenEnv` — environment variable containing the bearer secret. Environment
+    variable names must use letters, digits, and underscores and cannot begin
+    with a digit.
+  - `paths` — one or more canonical absolute URL paths. A path ending in `/`
+    authorizes that complete subtree. A path without a trailing `/` authorizes
+    only that exact file. Root scope `/`, traversal segments, repeated slashes,
+    and other non-canonical forms are rejected at startup.
 - `repositories` — required map from URL path segment to Git repository config.
   - `url` — required Git remote URL. Validated at config load: allowed forms
     are `ssh://`, `https://`, `git://`, and the scp-like shorthand
@@ -71,6 +89,11 @@ Fields:
     Validated at config load as a conservative refname: no leading `-`, no
     whitespace or control characters, no `..`, and none of the characters git
     forbids in refnames.
+
+If `credentials` is configured, every referenced token environment variable is
+required even when `KALIP_TOKEN` is also present. Kalip fails startup rather
+than silently falling back to the global token. This makes scope migrations
+fail closed.
 
 On each request, Kalip syncs the checkout deterministically. With a `ref`
 configured, it runs `git fetch origin -- <ref>` followed by

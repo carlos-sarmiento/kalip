@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -51,6 +52,7 @@ var (
 		"secrets.sops.yml",
 	}
 	repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	envNamePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 	// allowedURLSchemes is the set of Git transports Kalip is willing to hand to
 	// `git clone`. Notably excludes ext:: (arbitrary command execution) and
@@ -79,9 +81,19 @@ func DefaultVaultNames() []string {
 type Config struct {
 	Addr         string                      `yaml:"addr"`
 	Token        string                      `yaml:"-"`
+	Credentials  map[string]CredentialConfig `yaml:"credentials"`
 	WorkDir      string                      `yaml:"workDir"`
 	VaultNames   []string                    `yaml:"vaultNames"`
 	Repositories map[string]RepositoryConfig `yaml:"repositories"`
+}
+
+// CredentialConfig binds one bearer token, loaded from the named environment
+// variable, to one or more canonical request paths. A path ending in "/"
+// authorizes that subtree; all other paths are exact matches.
+type CredentialConfig struct {
+	TokenEnv string   `yaml:"tokenEnv"`
+	Token    string   `yaml:"-"`
+	Paths    []string `yaml:"paths"`
 }
 
 // RepositoryConfig describes a single mapped Git repository.
@@ -109,6 +121,10 @@ func Load(path string) (Config, error) {
 
 	cfg.applyDefaults()
 	cfg.Token = strings.TrimSpace(os.Getenv("KALIP_TOKEN"))
+	for name, credential := range cfg.Credentials {
+		credential.Token = strings.TrimSpace(os.Getenv(credential.TokenEnv))
+		cfg.Credentials[name] = credential
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("configuration errors: %w", err)
@@ -141,12 +157,41 @@ func (cfg *Config) applyDefaults() {
 		}
 	}
 	cfg.Repositories = cleanRepos
+
+	cleanCredentials := make(map[string]CredentialConfig, len(cfg.Credentials))
+	for name, credential := range cfg.Credentials {
+		credential.TokenEnv = strings.TrimSpace(credential.TokenEnv)
+		credential.Paths = cleanList(credential.Paths)
+		cleanCredentials[strings.TrimSpace(name)] = credential
+	}
+	cfg.Credentials = cleanCredentials
 }
 
 func (cfg Config) Validate() error {
 	var errs []error
-	if cfg.Token == "" {
+	if len(cfg.Credentials) == 0 && cfg.Token == "" {
 		errs = append(errs, errors.New("KALIP_TOKEN is required"))
+	}
+	for name, credential := range cfg.Credentials {
+		if err := validateCredentialName(name); err != nil {
+			errs = append(errs, err)
+		}
+		if credential.TokenEnv == "" {
+			errs = append(errs, fmt.Errorf("credentials.%s.tokenEnv is required", name))
+		} else if !envNamePattern.MatchString(credential.TokenEnv) {
+			errs = append(errs, fmt.Errorf("credentials.%s.tokenEnv %q must match %s", name, credential.TokenEnv, envNamePattern.String()))
+		}
+		if credential.Token == "" {
+			errs = append(errs, fmt.Errorf("credentials.%s token environment variable %s is required", name, credential.TokenEnv))
+		}
+		if len(credential.Paths) == 0 {
+			errs = append(errs, fmt.Errorf("credentials.%s.paths must contain at least one path", name))
+		}
+		for _, scope := range credential.Paths {
+			if err := validateCredentialPath(scope); err != nil {
+				errs = append(errs, fmt.Errorf("credentials.%s.paths entry %q: %w", name, scope, err))
+			}
+		}
 	}
 	if cfg.WorkDir == "" {
 		errs = append(errs, errors.New("workDir cannot be empty"))
@@ -185,6 +230,37 @@ func (cfg Config) Validate() error {
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
+	}
+	return nil
+}
+
+func validateCredentialName(name string) error {
+	if name == "" || len(name) > maxRepoNameLength || !repoNamePattern.MatchString(name) || name == "." || name == ".." {
+		return fmt.Errorf("credential name %q must match %s and cannot be . or ..", name, repoNamePattern.String())
+	}
+	return nil
+}
+
+func validateCredentialPath(scope string) error {
+	if scope == "" {
+		return errors.New("path must not be empty")
+	}
+	if !strings.HasPrefix(scope, "/") {
+		return errors.New("path must begin with /")
+	}
+	if strings.Contains(scope, "\x00") {
+		return errors.New("path must not contain NUL")
+	}
+	prefix := strings.HasSuffix(scope, "/")
+	canonical := path.Clean(scope)
+	if canonical == "/" {
+		return errors.New("root scope is not allowed")
+	}
+	if prefix {
+		canonical += "/"
+	}
+	if scope != canonical {
+		return fmt.Errorf("path must be canonical; use %q", canonical)
 	}
 	return nil
 }
