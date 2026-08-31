@@ -119,6 +119,121 @@ The image defaults to running as UID/GID `10001`, but it is safe to override the
 runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so
 `workDir: /var/lib/kalip` works in orchestrators that assign random UIDs.
 
+## Consumer init binary
+
+`kalip-init` is a separate, static helper that downloads rendered configuration,
+installs it locally, and optionally replaces itself with the service process. It
+runs once at startup; it is not a watcher or a runtime dependency on Kalip.
+
+The common single-file case uses exactly three environment variables:
+
+- `KALIP_INIT_URL` — the complete rendered-file URL.
+- `KALIP_INIT_DESTINATION` — the absolute local file path to install.
+- `KALIP_INIT_TOKEN_FILE` — the absolute path to the bearer credential file.
+
+All three variables are required in simple mode. For example:
+
+```sh
+export KALIP_INIT_URL=https://kalip.example.test/configs/service/config.yaml
+export KALIP_INIT_DESTINATION=/run/service/config.yaml
+export KALIP_INIT_TOKEN_FILE=/run/secrets/kalip-config-token
+kalip-init exec -- /usr/local/bin/service
+```
+
+Use `kalip-init fetch` to install the file without starting another process.
+Fetch or installation failure is always fatal; `exec` mode never starts the
+service after a failure and never treats a stale file as a fallback.
+
+For multiple files or credentials, set only `KALIP_INIT_CONFIG_FILE` to the
+absolute path of a manifest:
+
+```yaml
+version: 1
+baseURL: https://kalip.example.test
+destinationRoot: /run/service
+credentials:
+  default:
+    tokenFile: /run/secrets/kalip-config-token
+  policy:
+    tokenFile: /run/secrets/kalip-policy-token
+files:
+  - path: /configs/service/config.yaml
+    destination: config.yaml
+    credential: default
+  - path: /configs/service/policy.json
+    destination: policy.json
+    credential: policy
+```
+
+Manifest mode is mutually exclusive with the three simple-mode variables. The
+manifest contains credential file paths, never bearer values. File paths under
+`files` must be canonical Kalip paths, and destinations must be relative to
+`destinationRoot`.
+
+Downloaded files are created as `0660`, giving the runtime owner and group read
+and write access. Newly created destination directories use `0770`. The process
+must run with the UID and GID that should own new files. Credential files are
+read without following symlinks in any path component and are never modified.
+Manifest file paths have the same no-symlink requirement. Both must be regular
+files; FIFOs and devices are rejected without blocking startup.
+
+The published helper image can be used directly as an init container or as a
+Dockerfile source stage. Consumer images can copy the current binary with:
+
+```dockerfile
+COPY --from=ghcr.io/carlos-sarmiento/kalip-init:latest \
+  /usr/local/bin/kalip-init /usr/local/bin/kalip-init
+ENTRYPOINT ["/usr/local/bin/kalip-init", "exec", "--"]
+```
+
+Build the consumer image with `docker build --pull` (or the equivalent
+`pull: true` builder setting) to pick up a newer `kalip-init:latest`. The helper
+image also runs directly with `fetch` or `exec` as its command.
+
+### Consumer integration checklist
+
+Use this sequence when replacing application-specific Kalip download code:
+
+1. Copy `/usr/local/bin/kalip-init` from
+   `ghcr.io/carlos-sarmiento/kalip-init:latest` in the consumer Dockerfile.
+2. Make `kalip-init exec --` the image entrypoint. Keep the service executable
+   and arguments in `CMD`; if the image already has an entrypoint script, make
+   that script the command handed to `kalip-init`.
+3. Set all three simple-mode variables, or set only
+   `KALIP_INIT_CONFIG_FILE`. Treat any mixture as a deployment error.
+4. Mount each bearer credential as a read-only file and authorize it in Kalip
+   for only the exact rendered path or paths the consumer downloads. Do not put
+   bearer values in environment variables, URLs, image layers, or command-line
+   arguments.
+5. Run `kalip-init` as the same UID and GID that should own the installed
+   configuration. Ensure the destination parent is writable by that identity.
+6. Configure the application to read the same file named by
+   `KALIP_INIT_DESTINATION` (or the manifest destination), and keep its normal
+   parser as the final schema/startup check. An invalid installed document must
+   still make the application exit.
+7. Remove the consumer's old downloader and any automatic stale-file fallback.
+   When remote configuration is selected, failure must stop startup.
+8. Block application tools that mutate or provision local configuration while
+   remote mode is active. `kalip-init` handles startup installation, not local
+   configuration ownership policy.
+9. Document that a rendered configuration change takes effect on the next
+   service restart. Do not add polling or live reload around `kalip-init`.
+
+Before shipping a consumer migration, test one successful startup plus refused
+redirect, unauthorized response, unavailable Kalip, invalid application
+configuration, and unreadable credential cases. Verify that failure never
+starts the service, the credential mount remains read-only, and the installed
+file is owned by the intended UID/GID with mode `0660`.
+
+Outside loopback testing, source URLs must use HTTPS. URL credentials, query
+strings, fragments, redirects, empty responses, responses over 1 MiB, and token
+files containing whitespace are rejected. Every destination parent component is
+opened without following symlinks; a symlinked destination root or nested parent
+fails startup instead of redirecting the write. Downloads use a finite timeout
+and same-directory temporary files followed by flush, descriptor-relative atomic
+replacement, and directory synchronization. The helper never logs bearer values
+or response bodies.
+
 ### SSH authentication
 
 For SSH repository URLs, the container entrypoint can provision authentication

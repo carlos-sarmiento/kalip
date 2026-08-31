@@ -1,0 +1,67 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/carlos-sarmiento/kalip/internal/kalipinit"
+)
+
+func TestBinaryFetchesThenExecsCommand(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if got, want := request.Header.Get("Authorization"), "Bearer integration-token"; got != want {
+			t.Errorf("Authorization = %q, want %q", got, want)
+		}
+		_, _ = response.Write([]byte("installed: true\n"))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	binary := filepath.Join(root, "kalip-init")
+	build := exec.Command("go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, output)
+	}
+
+	tokenPath := filepath.Join(root, "token")
+	if err := os.WriteFile(tokenPath, []byte("integration-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(root, "rendered", "config.yaml")
+	command := exec.Command(binary, "exec", "--", "/bin/sh", "-c", "printf child-ran")
+	command.Env = append(withoutInitEnvironment(os.Environ()),
+		kalipinit.EnvURL+"="+server.URL+"/configs/service/config.yaml",
+		kalipinit.EnvDestination+"="+destination,
+		kalipinit.EnvTokenFile+"="+tokenPath,
+	)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "child-ran") {
+		t.Fatalf("output = %q", output)
+	}
+	body, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(body), "installed: true\n"; got != want {
+		t.Fatalf("config = %q, want %q", got, want)
+	}
+}
+
+func withoutInitEnvironment(environment []string) []string {
+	filtered := make([]string, 0, len(environment))
+	for _, entry := range environment {
+		if strings.HasPrefix(entry, "KALIP_INIT_") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
