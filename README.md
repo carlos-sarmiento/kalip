@@ -178,52 +178,132 @@ Manifest file paths have the same no-symlink requirement. Both must be regular
 files; FIFOs and devices are rejected without blocking startup.
 
 The published helper image can be used directly as an init container or as a
-Dockerfile source stage. Consumer images can copy the current binary with:
+Dockerfile source stage. Copying the binary into the consumer image and wrapping
+the service process is the default integration because startup ordering and
+failure behavior stay inside one container:
+
+```dockerfile
+FROM ghcr.io/carlos-sarmiento/kalip-init:latest AS kalip-init
+
+FROM <existing-runtime-image>
+COPY --from=kalip-init \
+  /usr/local/bin/kalip-init /usr/local/bin/kalip-init
+ENTRYPOINT ["/usr/local/bin/kalip-init", "exec", "--"]
+CMD ["/usr/local/bin/service", "--config", "/run/service/config.yaml"]
+```
+
+Keep the consumer's existing runtime image, `USER`, health check, ports, and
+other runtime settings. Replace its entrypoint with `kalip-init exec --`, then
+move the old entrypoint and its arguments into `CMD`. If the old entrypoint was
+a script, pass that executable script as the command; do not delete or duplicate
+its setup behavior. `kalip-init` fetches the configuration and then uses `exec`,
+so the service still receives signals directly and becomes PID 1.
+
+The stage name in the example is optional; this equivalent copy is also valid:
 
 ```dockerfile
 COPY --from=ghcr.io/carlos-sarmiento/kalip-init:latest \
   /usr/local/bin/kalip-init /usr/local/bin/kalip-init
-ENTRYPOINT ["/usr/local/bin/kalip-init", "exec", "--"]
 ```
+
+Do not run `kalip-init` in a Dockerfile `RUN` step. Rendering requires the
+runtime credential and must happen at container startup.
 
 Build the consumer image with `docker build --pull` (or the equivalent
 `pull: true` builder setting) to pick up a newer `kalip-init:latest`. The helper
 image also runs directly with `fetch` or `exec` as its command.
 
-### Consumer integration checklist
+At runtime, simple mode needs only the three variables and a read-only token
+mount. The token file must contain only the token bytes, with no trailing
+newline:
+
+```yaml
+environment:
+  KALIP_INIT_URL: https://kalip.example.test/configs/service/config.yaml
+  KALIP_INIT_DESTINATION: /run/service/config.yaml
+  KALIP_INIT_TOKEN_FILE: /run/secrets/kalip-config-token
+volumes:
+  - ./kalip-config-token:/run/secrets/kalip-config-token:ro
+```
+
+For manifest mode, mount the manifest and token files read-only and set only:
+
+```yaml
+environment:
+  KALIP_INIT_CONFIG_FILE: /run/kalip-init/manifest.yaml
+volumes:
+  - ./kalip-init.yaml:/run/kalip-init/manifest.yaml:ro
+  - ./kalip-config-token:/run/secrets/kalip-config-token:ro
+  - ./kalip-policy-token:/run/secrets/kalip-policy-token:ro
+```
+
+The simple-mode variables must be absent in manifest mode, not present with
+empty values. Likewise, `KALIP_INIT_CONFIG_FILE` must be absent in simple mode.
+This matters when a base image or shared deployment template declares empty
+environment variables.
+
+Use the helper image directly as an init container only when the orchestrator
+can mount one writable configuration volume into both containers and can block
+the service until the init container exits successfully. Run the helper with
+`fetch`, mount credentials and the manifest read-only, and mount the destination
+volume read-write. The direct image defaults to UID/GID `65532:65532`; override
+that runtime identity when the application uses another UID/GID. The application
+container must mount the resulting configuration volume and must not start when
+the init container fails.
+
+### One-pass integration checklist for project agents
 
 Use this sequence when replacing application-specific Kalip download code:
 
-1. Copy `/usr/local/bin/kalip-init` from
+1. Inspect the consumer's actual Dockerfile, image metadata, startup scripts,
+   runtime UID/GID, configuration path, parser, and local configuration mutation
+   tools. Record the current `ENTRYPOINT` and `CMD` before changing either.
+2. Copy `/usr/local/bin/kalip-init` from
    `ghcr.io/carlos-sarmiento/kalip-init:latest` in the consumer Dockerfile.
-2. Make `kalip-init exec --` the image entrypoint. Keep the service executable
+3. Make `kalip-init exec --` the image entrypoint. Keep the service executable
    and arguments in `CMD`; if the image already has an entrypoint script, make
    that script the command handed to `kalip-init`.
-3. Set all three simple-mode variables, or set only
-   `KALIP_INIT_CONFIG_FILE`. Treat any mixture as a deployment error.
-4. Mount each bearer credential as a read-only file and authorize it in Kalip
-   for only the exact rendered path or paths the consumer downloads. Do not put
-   bearer values in environment variables, URLs, image layers, or command-line
-   arguments.
-5. Run `kalip-init` as the same UID and GID that should own the installed
+4. Use simple mode for one file and one credential. Use manifest mode only for
+   multiple files or credentials. Remove every variable from the unused mode;
+   do not leave empty placeholders.
+5. Create a dedicated Kalip credential for the consumer and authorize the exact
+   canonical rendered path. Use a trailing-slash subtree grant only when the
+   manifest genuinely downloads that whole subtree. Never use the legacy global
+   token for a new consumer.
+6. Mount each bearer credential as a read-only regular file containing no
+   whitespace. Do not put bearer values in environment variables, URLs, image
+   layers, command-line arguments, logs, or committed files.
+7. Run `kalip-init` as the same UID and GID that should own the installed
    configuration. Ensure the destination parent is writable by that identity.
-6. Configure the application to read the same file named by
+8. Configure the application to read the same file named by
    `KALIP_INIT_DESTINATION` (or the manifest destination), and keep its normal
    parser as the final schema/startup check. An invalid installed document must
    still make the application exit.
-7. Remove the consumer's old downloader and any automatic stale-file fallback.
+9. Remove the consumer's old downloader and any automatic stale-file fallback.
    When remote configuration is selected, failure must stop startup.
-8. Block application tools that mutate or provision local configuration while
+10. Block application tools that mutate or provision local configuration while
    remote mode is active. `kalip-init` handles startup installation, not local
    configuration ownership policy.
-9. Document that a rendered configuration change takes effect on the next
+11. Remove the retired local configuration mount only after the Kalip render,
+    scoped credential, and compatible consumer image are ready. Keep rollback an
+    explicit deployment action, never an automatic runtime fallback.
+12. Document that a rendered configuration change takes effect on the next
    service restart. Do not add polling or live reload around `kalip-init`.
 
 Before shipping a consumer migration, test one successful startup plus refused
 redirect, unauthorized response, unavailable Kalip, invalid application
 configuration, and unreadable credential cases. Verify that failure never
 starts the service, the credential mount remains read-only, and the installed
-file is owned by the intended UID/GID with mode `0660`.
+file is owned by the intended UID/GID with mode `0660`. Build with pull enabled,
+inspect the resulting image to confirm the intended entrypoint and command, and
+run the consumer's normal test, lint, and image-build gates.
+
+Deliver cross-repository migrations in dependency order: compatible consumer
+image, configuration repository content and encrypted overlay, Kalip repository
+and scoped-credential wiring, then consumer deployment wiring. Do not switch a
+consumer until Kalip serves its exact path and the authorization boundary has
+been verified with unauthenticated denial, unrelated-credential denial, and
+successful dedicated-credential rendering.
 
 Outside loopback testing, source URLs must use HTTPS. URL credentials, query
 strings, fragments, redirects, empty responses, responses over 1 MiB, and token
