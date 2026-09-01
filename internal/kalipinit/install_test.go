@@ -59,6 +59,27 @@ func TestInstallFetchesAndAtomicallyReplacesFile(t *testing.T) {
 	}
 }
 
+func TestParseFileMode(t *testing.T) {
+	for _, value := range []string{"0600", "0640", "0660"} {
+		t.Run(value, func(t *testing.T) {
+			mode, err := ParseFileMode(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprintf("%04o", mode.Perm()); got != value {
+				t.Fatalf("mode = %s, want %s", got, value)
+			}
+		})
+	}
+	for _, value := range []string{"600", "0644", "0670", "0700", "not-a-mode"} {
+		t.Run("reject_"+value, func(t *testing.T) {
+			if _, err := ParseFileMode(value); err == nil {
+				t.Fatalf("ParseFileMode(%q) succeeded", value)
+			}
+		})
+	}
+}
+
 func TestInstallFetchesEntireBatchBeforeReplacement(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/second.yaml" {
@@ -315,7 +336,7 @@ func TestInstallHonorsClientTimeout(t *testing.T) {
 	}}}, &http.Client{
 		Timeout:       10 * time.Millisecond,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-	})
+	}, defaultFileMode)
 	if err == nil || (!strings.Contains(err.Error(), "request failed") && !strings.Contains(err.Error(), "timed out")) {
 		t.Fatalf("error = %v", err)
 	}

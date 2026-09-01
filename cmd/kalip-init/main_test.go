@@ -33,7 +33,7 @@ func TestBinaryFetchesThenExecsCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	destination := filepath.Join(root, "rendered", "config.yaml")
-	command := exec.Command(binary, "exec", "--", "/bin/sh", "-c", "printf child-ran")
+	command := exec.Command(binary, "--mode", "0600", "exec", "--", "/bin/sh", "-c", "printf child-ran")
 	command.Env = append(withoutInitEnvironment(os.Environ()),
 		kalipinit.EnvURL+"="+server.URL+"/configs/service/config.yaml",
 		kalipinit.EnvDestination+"="+destination,
@@ -52,6 +52,19 @@ func TestBinaryFetchesThenExecsCommand(t *testing.T) {
 	}
 	if got, want := string(body), "installed: true\n"; got != want {
 		t.Fatalf("config = %q, want %q", got, want)
+	}
+	metadata, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := metadata.Mode().Perm(), os.FileMode(0o600); got != want {
+		t.Fatalf("mode = %04o, want %04o", got, want)
+	}
+}
+
+func TestRunRejectsUnsafeMode(t *testing.T) {
+	if got, want := run([]string{"--mode", "0644", "fetch"}), exitUsage; got != want {
+		t.Fatalf("exit code = %d, want %d", got, want)
 	}
 }
 

@@ -170,9 +170,11 @@ manifest contains credential file paths, never bearer values. File paths under
 `files` must be canonical Kalip paths, and destinations must be relative to
 `destinationRoot`.
 
-Downloaded files are created as `0660`, giving the runtime owner and group read
-and write access. Newly created destination directories use `0770`. The process
-must run with the UID and GID that should own new files. Credential files are
+Downloaded files default to `0660`, giving the runtime owner and group read and
+write access. Pass `--mode 0600` or `--mode 0640` before the `fetch` or `exec`
+command when the consumer needs a stricter file mode; other modes are rejected.
+Newly created destination directories use `0770`. The process must run with the
+UID and GID that should own new files. Credential files are
 read without following symlinks in any path component and are never modified.
 Manifest file paths have the same no-symlink requirement. Both must be regular
 files; FIFOs and devices are rejected without blocking startup.
@@ -294,9 +296,10 @@ Before shipping a consumer migration, test one successful startup plus refused
 redirect, unauthorized response, unavailable Kalip, invalid application
 configuration, and unreadable credential cases. Verify that failure never
 starts the service, the credential mount remains read-only, and the installed
-file is owned by the intended UID/GID with mode `0660`. Build with pull enabled,
-inspect the resulting image to confirm the intended entrypoint and command, and
-run the consumer's normal test, lint, and image-build gates.
+file is owned by the intended UID/GID with the expected mode (`0660` by default
+or the stricter mode explicitly selected by the consumer). Build with pull
+enabled, inspect the resulting image to confirm the intended entrypoint and
+command, and run the consumer's normal test, lint, and image-build gates.
 
 Deliver cross-repository migrations in dependency order: compatible consumer
 image, configuration repository content and encrypted overlay, Kalip repository

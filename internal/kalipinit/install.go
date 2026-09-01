@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -22,7 +23,7 @@ const (
 	requestTimeout   = 35 * time.Second
 	maxRenderedBytes = 1024 * 1024
 	maxTokenBytes    = 4096
-	configFileMode   = 0o660
+	defaultFileMode  = os.FileMode(0o660)
 	directoryMode    = 0o770
 )
 
@@ -38,16 +39,51 @@ type stagedFile struct {
 // installed, but Install always returns an error so an exec-mode application
 // never starts with a partial set.
 func Install(ctx context.Context, cfg Config) error {
+	return InstallWithMode(ctx, cfg, defaultFileMode)
+}
+
+// InstallWithMode installs every configured file with the requested safe
+// owner/group access mode.
+func InstallWithMode(ctx context.Context, cfg Config, fileMode os.FileMode) error {
+	if err := validateFileMode(fileMode); err != nil {
+		return err
+	}
 	client := &http.Client{
 		Timeout: requestTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	return install(ctx, cfg, client)
+	return install(ctx, cfg, client, fileMode)
 }
 
-func install(ctx context.Context, cfg Config, client *http.Client) error {
+// ParseFileMode parses the safe octal modes accepted by the command-line
+// interface.
+func ParseFileMode(value string) (os.FileMode, error) {
+	if len(value) != 4 || value[0] != '0' {
+		return 0, errors.New("must be an octal mode: 0600, 0640, or 0660")
+	}
+	parsed, err := strconv.ParseUint(value, 8, 32)
+	if err != nil {
+		return 0, errors.New("must be an octal mode: 0600, 0640, or 0660")
+	}
+	mode := os.FileMode(parsed)
+	if err := validateFileMode(mode); err != nil {
+		return 0, err
+	}
+	return mode, nil
+}
+
+func validateFileMode(fileMode os.FileMode) error {
+	switch fileMode {
+	case 0o600, 0o640, 0o660:
+		return nil
+	default:
+		return errors.New("must be one of 0600, 0640, or 0660")
+	}
+}
+
+func install(ctx context.Context, cfg Config, client *http.Client, fileMode os.FileMode) error {
 	if len(cfg.Files) == 0 {
 		return errors.New("no files configured")
 	}
@@ -76,7 +112,7 @@ func install(ctx context.Context, cfg Config, client *http.Client) error {
 			credentials[file.TokenFile] = token
 		}
 
-		prepared, err := stage(ctx, client, file, token)
+		prepared, err := stage(ctx, client, file, token, fileMode)
 		if err != nil {
 			return err
 		}
@@ -97,7 +133,7 @@ func install(ctx context.Context, cfg Config, client *http.Client) error {
 	return nil
 }
 
-func stage(ctx context.Context, client *http.Client, file File, token string) (stagedFile, error) {
+func stage(ctx context.Context, client *http.Client, file File, token string, fileMode os.FileMode) (stagedFile, error) {
 	directory := filepath.Dir(file.Destination)
 	directoryFile, err := openOrCreateDirectory(directory)
 	if err != nil {
@@ -110,7 +146,7 @@ func stage(ctx context.Context, client *http.Client, file File, token string) (s
 		}
 	}()
 
-	temporary, temporaryName, err := createTemporary(directoryFile, filepath.Base(file.Destination))
+	temporary, temporaryName, err := createTemporary(directoryFile, filepath.Base(file.Destination), fileMode)
 	if err != nil {
 		return stagedFile{}, fmt.Errorf("prepare destination for %s: %w", file.Destination, err)
 	}
@@ -122,7 +158,7 @@ func stage(ctx context.Context, client *http.Client, file File, token string) (s
 		}
 	}()
 
-	if err := temporary.Chmod(configFileMode); err != nil {
+	if err := temporary.Chmod(fileMode); err != nil {
 		return stagedFile{}, fmt.Errorf("set permissions for %s: %w", file.Destination, err)
 	}
 	if err := download(ctx, client, file.URL, token, temporary); err != nil {
@@ -275,7 +311,7 @@ func openOrCreateDirectory(path string) (*os.File, error) {
 	return current, nil
 }
 
-func createTemporary(directory *os.File, destinationBase string) (*os.File, string, error) {
+func createTemporary(directory *os.File, destinationBase string, fileMode os.FileMode) (*os.File, string, error) {
 	for range 100 {
 		random := make([]byte, 12)
 		if _, err := rand.Read(random); err != nil {
@@ -286,7 +322,7 @@ func createTemporary(directory *os.File, destinationBase string) (*os.File, stri
 			int(directory.Fd()),
 			name,
 			unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW,
-			configFileMode,
+			uint32(fileMode.Perm()),
 		)
 		if errors.Is(err, unix.EEXIST) {
 			continue

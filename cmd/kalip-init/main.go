@@ -4,7 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -27,8 +29,24 @@ func main() {
 }
 
 func run(arguments []string) int {
+	flags := flag.NewFlagSet("kalip-init", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	modeValue := flags.String("mode", "0660", "installed file mode (0600, 0640, or 0660)")
+	if err := flags.Parse(arguments); err != nil {
+		printUsage()
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return exitUsage
+	}
+	arguments = flags.Args()
 	if len(arguments) == 0 {
 		printUsage()
+		return exitUsage
+	}
+	fileMode, err := kalipinit.ParseFileMode(*modeValue)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "kalip-init: mode:", err)
 		return exitUsage
 	}
 
@@ -61,7 +79,7 @@ func run(arguments []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := kalipinit.Install(ctx, cfg); err != nil {
+	if err := kalipinit.InstallWithMode(ctx, cfg, fileMode); err != nil {
 		fmt.Fprintln(os.Stderr, "kalip-init:", err)
 		return exitInstall
 	}
@@ -87,5 +105,5 @@ func run(arguments []string) int {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "usage: kalip-init fetch | kalip-init exec -- command [args...]")
+	fmt.Fprintln(os.Stderr, "usage: kalip-init [--mode 0600|0640|0660] fetch | kalip-init [--mode 0600|0640|0660] exec -- command [args...]")
 }
