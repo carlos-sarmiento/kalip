@@ -54,6 +54,18 @@ type manifestFile struct {
 	Credential  string `yaml:"credential"`
 }
 
+// EnvironmentTriggered reports whether any kalip-init configuration variable
+// is present. Empty values still count as a trigger so LoadEnvironment can
+// reject incomplete configuration instead of silently skipping it.
+func EnvironmentTriggered(lookup func(string) (string, bool)) bool {
+	for _, name := range []string{EnvConfigFile, EnvURL, EnvDestination, EnvTokenFile} {
+		if _, set := lookup(name); set {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadEnvironment selects either the three-variable simple form or the
 // mutually exclusive manifest-file form.
 func LoadEnvironment(lookup func(string) (string, bool)) (Config, error) {

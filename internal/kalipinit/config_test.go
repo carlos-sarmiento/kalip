@@ -26,6 +26,26 @@ func TestLoadEnvironmentSimpleMode(t *testing.T) {
 	}
 }
 
+func TestEnvironmentTriggered(t *testing.T) {
+	tests := []struct {
+		name        string
+		environment map[string]string
+		want        bool
+	}{
+		{name: "absent", environment: map[string]string{}, want: false},
+		{name: "simple", environment: map[string]string{EnvURL: "https://kalip.example.test/config.yaml"}, want: true},
+		{name: "empty simple", environment: map[string]string{EnvURL: ""}, want: true},
+		{name: "manifest", environment: map[string]string{EnvConfigFile: "/run/kalip-init.yaml"}, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := EnvironmentTriggered(mapLookup(test.environment)); got != test.want {
+				t.Fatalf("EnvironmentTriggered() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestLoadEnvironmentSimpleModeRequiresAllVariables(t *testing.T) {
 	_, err := LoadEnvironment(mapLookup(map[string]string{EnvURL: "https://kalip.example.test/configs/service/config.yaml"}))
 	if err == nil || !strings.Contains(err.Error(), EnvDestination) || !strings.Contains(err.Error(), EnvTokenFile) {

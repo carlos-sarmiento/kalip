@@ -1,4 +1,4 @@
-// kalip-init installs rendered Kalip files before handing control to a service.
+// kalip-init installs rendered Kalip files when its environment triggers it.
 package main
 
 import (
@@ -8,20 +8,16 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"syscall"
 
 	"github.com/carlos-sarmiento/kalip/internal/kalipinit"
-	"golang.org/x/sys/unix"
 )
 
 const (
-	exitUsage     = 64
-	exitConfig    = 78
-	exitInstall   = 74
-	exitCannotRun = 126
-	exitNotFound  = 127
+	exitUsage   = 64
+	exitConfig  = 78
+	exitInstall = 74
 )
 
 func main() {
@@ -40,30 +36,21 @@ func run(arguments []string) int {
 		return exitUsage
 	}
 	arguments = flags.Args()
-	if len(arguments) == 0 {
-		printUsage()
-		return exitUsage
-	}
 	fileMode, err := kalipinit.ParseFileMode(*modeValue)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kalip-init: mode:", err)
 		return exitUsage
 	}
 
-	var command []string
-	switch arguments[0] {
-	case "fetch":
+	switch {
+	case len(arguments) == 0:
+		// Bare invocation is the preferred one-shot interface.
+	case arguments[0] == "fetch":
 		if len(arguments) != 1 {
 			printUsage()
 			return exitUsage
 		}
-	case "exec":
-		if len(arguments) < 3 || arguments[1] != "--" {
-			printUsage()
-			return exitUsage
-		}
-		command = arguments[2:]
-	case "help", "-h", "--help":
+	case arguments[0] == "help" || arguments[0] == "-h" || arguments[0] == "--help":
 		printUsage()
 		return 0
 	default:
@@ -71,39 +58,28 @@ func run(arguments []string) int {
 		return exitUsage
 	}
 
-	cfg, err := kalipinit.LoadEnvironment(os.LookupEnv)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "kalip-init: configuration:", err)
-		return exitConfig
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := kalipinit.InstallWithMode(ctx, cfg, fileMode); err != nil {
-		fmt.Fprintln(os.Stderr, "kalip-init:", err)
-		return exitInstall
-	}
-	fmt.Fprintf(os.Stderr, "kalip-init: installed %d rendered file(s)\n", len(cfg.Files))
-
-	if len(command) == 0 {
-		return 0
-	}
-	stop()
-	executable, err := exec.LookPath(command[0])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "kalip-init: command not found: %s\n", command[0])
-		return exitNotFound
-	}
-	if err := unix.Exec(executable, command, os.Environ()); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return exitNotFound
+	if kalipinit.EnvironmentTriggered(os.LookupEnv) {
+		cfg, err := kalipinit.LoadEnvironment(os.LookupEnv)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "kalip-init: configuration:", err)
+			return exitConfig
 		}
-		fmt.Fprintln(os.Stderr, "kalip-init: execute command:", err)
-		return exitCannotRun
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := kalipinit.InstallWithMode(ctx, cfg, fileMode); err != nil {
+			fmt.Fprintln(os.Stderr, "kalip-init:", err)
+			return exitInstall
+		}
+		fmt.Fprintf(os.Stderr, "kalip-init: installed %d rendered file(s)\n", len(cfg.Files))
+		stop()
+	} else {
+		fmt.Fprintln(os.Stderr, "kalip-init: warning: no KALIP_INIT_* configuration found; no configuration file was downloaded from Kalip. The service may be unconfigured and may fail to start.")
 	}
+
 	return 0
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "usage: kalip-init [--mode 0600|0640|0660] fetch | kalip-init [--mode 0600|0640|0660] exec -- command [args...]")
+	fmt.Fprintln(os.Stderr, "usage: kalip-init [--mode 0600|0640|0660] [fetch]")
 }

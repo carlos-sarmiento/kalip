@@ -121,9 +121,9 @@ runtime user ID. `/var/lib/kalip` is writable by arbitrary container users so
 
 ## Consumer init binary
 
-`kalip-init` is a separate, static helper that downloads rendered configuration,
-installs it locally, and optionally replaces itself with the service process. It
-runs once at startup; it is not a watcher or a runtime dependency on Kalip.
+`kalip-init` is a separate, static helper that downloads rendered configuration
+and installs it locally. It runs once at startup; it is not a watcher or a
+runtime dependency on Kalip.
 
 The common single-file case uses exactly three environment variables:
 
@@ -137,12 +137,21 @@ All three variables are required in simple mode. For example:
 export KALIP_INIT_URL=https://kalip.example.test/configs/service/config.yaml
 export KALIP_INIT_DESTINATION=/run/service/config.yaml
 export KALIP_INIT_TOKEN_FILE=/run/secrets/kalip-config-token
-kalip-init exec -- /usr/local/bin/service
+kalip-init
 ```
 
-Use `kalip-init fetch` to install the file without starting another process.
-Fetch or installation failure is always fatal; `exec` mode never starts the
-service after a failure and never treats a stale file as a fallback.
+Bare `kalip-init` is the preferred interface. `kalip-init fetch` remains an
+equivalent compatibility alias. When none of the four supported environment
+variables is present, the helper explicitly warns that no configuration file was
+downloaded from Kalip and that the service may be unconfigured and fail to
+start, then exits successfully. This lets an entrypoint invoke it
+unconditionally before starting the service. If any supported variable is
+present, the helper treats that as an explicit trigger: partial, mixed, invalid,
+fetch, or installation failures remain fatal and never treat a stale file as a
+fallback.
+
+`kalip-init` does not start or replace the service process. Process startup and
+the final service `exec` belong exclusively to the consumer entrypoint.
 
 For multiple files or credentials, set only `KALIP_INIT_CONFIG_FILE` to the
 absolute path of a manifest:
@@ -171,8 +180,8 @@ manifest contains credential file paths, never bearer values. File paths under
 `destinationRoot`.
 
 Downloaded files default to `0660`, giving the runtime owner and group read and
-write access. Pass `--mode 0600` or `--mode 0640` before the `fetch` or `exec`
-command when the consumer needs a stricter file mode; other modes are rejected.
+write access. Pass `--mode 0600` or `--mode 0640` to the bare command when the
+consumer needs a stricter file mode; other modes are rejected.
 Newly created destination directories use `0770`. The process must run with the
 UID and GID that should own new files. Credential files are
 read without following symlinks in any path component and are never modified.
@@ -180,9 +189,10 @@ Manifest file paths have the same no-symlink requirement. Both must be regular
 files; FIFOs and devices are rejected without blocking startup.
 
 The published helper image can be used directly as an init container or as a
-Dockerfile source stage. Copying the binary into the consumer image and wrapping
-the service process is the default integration because startup ordering and
-failure behavior stay inside one container:
+Dockerfile source stage. Copying the binary into the consumer image and invoking
+it unconditionally from the consumer entrypoint keeps startup ordering and
+failure behavior inside one container without coupling `kalip-init` to the
+service process:
 
 ```dockerfile
 FROM ghcr.io/carlos-sarmiento/kalip-init:latest AS kalip-init
@@ -190,16 +200,26 @@ FROM ghcr.io/carlos-sarmiento/kalip-init:latest AS kalip-init
 FROM <existing-runtime-image>
 COPY --from=kalip-init \
   /usr/local/bin/kalip-init /usr/local/bin/kalip-init
-ENTRYPOINT ["/usr/local/bin/kalip-init", "exec", "--"]
+COPY service-entrypoint.sh /usr/local/bin/service-entrypoint
+ENTRYPOINT ["/usr/local/bin/service-entrypoint"]
 CMD ["/usr/local/bin/service", "--config", "/run/service/config.yaml"]
 ```
 
+The entrypoint only needs to run the helper and then replace itself with the
+service; it does not inspect or validate any Kalip environment variables:
+
+```sh
+#!/bin/sh
+set -eu
+/usr/local/bin/kalip-init --mode 0600
+exec "$@"
+```
+
 Keep the consumer's existing runtime image, `USER`, health check, ports, and
-other runtime settings. Replace its entrypoint with `kalip-init exec --`, then
-move the old entrypoint and its arguments into `CMD`. If the old entrypoint was
-a script, pass that executable script as the command; do not delete or duplicate
-its setup behavior. `kalip-init` fetches the configuration and then uses `exec`,
-so the service still receives signals directly and becomes PID 1.
+other runtime settings. If the image already has an entrypoint script, invoke
+`kalip-init` near its start and preserve the rest of its setup behavior. The
+final `exec` remains the consumer entrypoint's responsibility so the service
+receives signals directly and becomes PID 1.
 
 The stage name in the example is optional; this equivalent copy is also valid:
 
@@ -213,7 +233,7 @@ runtime credential and must happen at container startup.
 
 Build the consumer image with `docker build --pull` (or the equivalent
 `pull: true` builder setting) to pick up a newer `kalip-init:latest`. The helper
-image also runs directly with `fetch` or `exec` as its command.
+image also runs directly with no command; `fetch` remains a compatibility alias.
 
 At runtime, simple mode needs only the three variables and a read-only token
 mount. The token file must contain only the token bytes, with no trailing
@@ -262,9 +282,9 @@ Use this sequence when replacing application-specific Kalip download code:
    tools. Record the current `ENTRYPOINT` and `CMD` before changing either.
 2. Copy `/usr/local/bin/kalip-init` from
    `ghcr.io/carlos-sarmiento/kalip-init:latest` in the consumer Dockerfile.
-3. Make `kalip-init exec --` the image entrypoint. Keep the service executable
-   and arguments in `CMD`; if the image already has an entrypoint script, make
-   that script the command handed to `kalip-init`.
+3. Invoke bare `kalip-init` unconditionally from the consumer entrypoint, then
+   `exec` the service normally. The entrypoint must not inspect `KALIP_INIT_*`
+   variables or duplicate the helper's mode selection and validation.
 4. Use simple mode for one file and one credential. Use manifest mode only for
    multiple files or credentials. Remove every variable from the unused mode;
    do not leave empty placeholders.
@@ -284,8 +304,8 @@ Use this sequence when replacing application-specific Kalip download code:
 9. Remove the consumer's old downloader and any automatic stale-file fallback.
    When remote configuration is selected, failure must stop startup.
 10. Block application tools that mutate or provision local configuration while
-   remote mode is active. `kalip-init` handles startup installation, not local
-   configuration ownership policy.
+   remote mode is active. Application code may make that ownership decision;
+   the entrypoint must not duplicate Kalip's environment detection.
 11. Remove the retired local configuration mount only after the Kalip render,
     scoped credential, and compatible consumer image are ready. Keep rollback an
     explicit deployment action, never an automatic runtime fallback.
