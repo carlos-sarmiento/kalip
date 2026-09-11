@@ -68,6 +68,258 @@ custom: !example/value preserved
 	}
 }
 
+func TestYAMLIncludeUsesOverlayMergeLanguage(t *testing.T) {
+	root := t.TempDir()
+	basePath := filepath.Join(root, "base.yaml")
+	configDir := filepath.Join(root, "agent")
+	if err := os.Mkdir(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(basePath, []byte(`
+version: 1
+nested:
+  inherited: true
+  overridden: base
+items: !kalip/overwrite-array [base]
+positional: !kalip/merge-positional-array
+  - name: inherited
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte(`
+<<: !kalip/include ../base.yaml
+nested:
+  overridden: agent
+items: [agent, replacement]
+positional:
+  - unique: true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loader := &staticSecretOverlayLoader{}
+	response, err := NewYAMLRenderer().Render(context.Background(), Request{
+		RepoRoot:       root,
+		RelPath:        "agent/config.yaml",
+		AbsPath:        configPath,
+		SecretOverlays: loader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := yaml.Unmarshal(response.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	nested := got["nested"].(map[string]any)
+	if nested["inherited"] != true || nested["overridden"] != "agent" {
+		t.Fatalf("nested = %#v", nested)
+	}
+	items := got["items"].([]any)
+	if len(items) != 2 || items[0] != "agent" || items[1] != "replacement" {
+		t.Fatalf("items = %#v", items)
+	}
+	positional := got["positional"].([]any)[0].(map[string]any)
+	if positional["name"] != "inherited" || positional["unique"] != true {
+		t.Fatalf("positional = %#v", positional)
+	}
+	if strings.Contains(string(response.Body), "!kalip/") {
+		t.Fatalf("directive leaked into output:\n%s", response.Body)
+	}
+}
+
+func TestYAMLIncludeArrayCollisionRequiresDirective(t *testing.T) {
+	_, _, err := renderYAMLIncludeFixture(t, "items: [base]\n", "items: [agent]\n")
+	assertYAMLErrorContains(t, err, "array collision requires")
+}
+
+func TestYAMLIncludeOverwriteMapReplacesInheritedMapping(t *testing.T) {
+	response, _, err := renderYAMLIncludeFixture(t, `
+servers:
+  inherited:
+    enabled: true
+  replaced:
+    value: base
+`, `
+servers: !kalip/overwrite-map
+  narrow:
+    enabled: true
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := yaml.Unmarshal(response.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	servers := got["servers"].(map[string]any)
+	if len(servers) != 1 || servers["narrow"].(map[string]any)["enabled"] != true {
+		t.Fatalf("servers = %#v", servers)
+	}
+	if strings.Contains(string(response.Body), "!kalip/") {
+		t.Fatalf("directive leaked into output:\n%s", response.Body)
+	}
+}
+
+func TestYAMLIncludeRejectsEscapeCycleAndInvalidPosition(t *testing.T) {
+	t.Run("absolute-path", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside.yaml")
+		if err := os.WriteFile(outside, []byte("value: outside\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(root, "config.yaml")
+		body := "<<: !kalip/include " + filepath.ToSlash(outside) + "\n"
+		if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loader := &staticSecretOverlayLoader{}
+		_, err := NewYAMLRenderer().Render(context.Background(), Request{RepoRoot: root, RelPath: "config.yaml", AbsPath: configPath, SecretOverlays: loader})
+		assertYAMLErrorContains(t, err, "include path must be relative")
+	})
+
+	t.Run("relative-escape", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "repo")
+		if err := os.Mkdir(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(parent, "outside.yaml"), []byte("value: outside\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(root, "config.yaml")
+		if err := os.WriteFile(configPath, []byte("<<: !kalip/include ../outside.yaml\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loader := &staticSecretOverlayLoader{}
+		_, err := NewYAMLRenderer().Render(context.Background(), Request{RepoRoot: root, RelPath: "config.yaml", AbsPath: configPath, SecretOverlays: loader})
+		assertYAMLErrorContains(t, err, "include path escapes repo root")
+	})
+
+	t.Run("symlink-escape", func(t *testing.T) {
+		root := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "outside.yaml")
+		if err := os.WriteFile(outside, []byte("value: outside\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "linked.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(root, "config.yaml")
+		if err := os.WriteFile(configPath, []byte("<<: !kalip/include linked.yaml\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loader := &staticSecretOverlayLoader{}
+		_, err := NewYAMLRenderer().Render(context.Background(), Request{RepoRoot: root, RelPath: "config.yaml", AbsPath: configPath, SecretOverlays: loader})
+		assertYAMLErrorContains(t, err, "include path escapes repo root")
+	})
+
+	t.Run("cycle", func(t *testing.T) {
+		root := t.TempDir()
+		first := filepath.Join(root, "first.yaml")
+		second := filepath.Join(root, "second.yaml")
+		if err := os.WriteFile(first, []byte("<<: !kalip/include second.yaml\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(second, []byte("<<: !kalip/include first.yaml\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loader := &staticSecretOverlayLoader{}
+		_, err := NewYAMLRenderer().Render(context.Background(), Request{RepoRoot: root, RelPath: "first.yaml", AbsPath: first, SecretOverlays: loader})
+		assertYAMLErrorContains(t, err, "include cycle")
+	})
+
+	t.Run("invalid-position", func(t *testing.T) {
+		_, _, err := renderYAMLFixture(t, "value: !kalip/include base.yaml\n", "")
+		assertYAMLErrorContains(t, err, "valid only as a YAML merge value")
+	})
+}
+
+func TestYAMLSubstitutionsRunLastAndAreRemoved(t *testing.T) {
+	response, _, err := renderYAMLFixture(t, `
+__substitutions:
+  agent: base
+  nested: ${agent}
+  yaml: "true"
+message: Hello ${agent}; ${missing} remains.
+singlePass: ${nested}
+typed: ${yaml}
+mapping:
+  ${agent}: keys-are-not-substituted
+items: ["${agent}", unchanged]
+`, `{"__substitutions":{"agent":"overlay"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := yaml.Unmarshal(response.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := got["__substitutions"]; exists {
+		t.Fatalf("__substitutions leaked into output:\n%s", response.Body)
+	}
+	if got["message"] != "Hello overlay; ${missing} remains." {
+		t.Fatalf("message = %#v", got["message"])
+	}
+	if got["singlePass"] != "${agent}" {
+		t.Fatalf("singlePass = %#v", got["singlePass"])
+	}
+	if got["typed"] != "true" {
+		t.Fatalf("typed = %#v", got["typed"])
+	}
+	if _, exists := got["mapping"].(map[string]any)["${agent}"]; !exists {
+		t.Fatalf("mapping key was substituted: %#v", got["mapping"])
+	}
+	if got["items"].([]any)[0] != "overlay" {
+		t.Fatalf("items = %#v", got["items"])
+	}
+}
+
+func TestYAMLSubstitutionValidation(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		public  string
+		message string
+	}{
+		{name: "not-mapping", public: "__substitutions: value\n", message: "must be a mapping"},
+		{name: "empty-key", public: "__substitutions: {'': value}\n", message: "keys must be non-empty strings"},
+		{name: "brace-key", public: "__substitutions: {'bad}': value}\n", message: "keys must be non-empty strings"},
+		{name: "non-string-value", public: "__substitutions: {key: 42}\n", message: "values must be strings"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, err := renderYAMLFixture(t, test.public, "")
+			assertYAMLErrorContains(t, err, test.message)
+		})
+	}
+}
+
+func TestYAMLSubstitutionErrorsRedactOverlayKeys(t *testing.T) {
+	const secret = "SUPER_SECRET_SUBSTITUTION_MARKER"
+	_, _, err := renderYAMLFixture(t, "value: public\n", `{"__substitutions":{"`+secret+`":42}}`)
+	if err == nil {
+		t.Fatal("expected substitution validation error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("substitution error leaked overlay key: %v", err)
+	}
+}
+
+func renderYAMLIncludeFixture(t *testing.T, base, override string) (Response, *staticSecretOverlayLoader, error) {
+	t.Helper()
+	root := t.TempDir()
+	basePath := filepath.Join(root, "base.yaml")
+	if err := os.WriteFile(basePath, []byte(base), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("<<: !kalip/include base.yaml\n"+override), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loader := &staticSecretOverlayLoader{}
+	response, err := NewYAMLRenderer().Render(context.Background(), Request{RepoRoot: root, RelPath: "config.yaml", AbsPath: configPath, SecretOverlays: loader})
+	return response, loader, err
+}
+
 func TestYAMLMergeMappingsScalarsAndNewArray(t *testing.T) {
 	response, _, err := renderYAMLFixture(t, `
 server:
@@ -230,6 +482,7 @@ func TestYAMLDirectiveValidation(t *testing.T) {
 		message string
 	}{
 		{name: "non-array", public: "value: !kalip/overwrite-array public\n", message: "valid only on an array"},
+		{name: "overwrite-map-on-array", public: "value: !kalip/overwrite-map [one]\n", message: "valid only on a mapping"},
 		{name: "unknown", public: "value: !kalip/merge-array [one]\n", message: "unknown directive !kalip/merge-array"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

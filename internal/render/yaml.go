@@ -10,12 +10,15 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlos-sarmiento/kalip/internal/pathsafe"
 	"gopkg.in/yaml.v3"
 )
 
 const (
+	includeDirective              = "!kalip/include"
 	mergePositionalArrayDirective = "!kalip/merge-positional-array"
 	overwriteArrayDirective       = "!kalip/overwrite-array"
+	overwriteMapDirective         = "!kalip/overwrite-map"
 )
 
 // YAML limits are variables so focused tests can lower them. Production code
@@ -66,6 +69,9 @@ func (YAMLRenderer) Render(ctx context.Context, req Request) (Response, error) {
 	if err != nil {
 		return Response{}, err
 	}
+	if err := expandYAMLIncludes(ctx, document, req.AbsPath, req.RepoRoot, map[string]bool{}); err != nil {
+		return Response{}, err
+	}
 	publicRoot := document.Content[0]
 	aliasProtected, err := validatePublicYAML(publicRoot)
 	if err != nil {
@@ -89,6 +95,9 @@ func (YAMLRenderer) Render(ctx context.Context, req Request) (Response, error) {
 	}
 
 	stripKalipDirectives(document.Content[0], map[*yaml.Node]struct{}{})
+	if err := applyYAMLSubstitutions(document.Content[0]); err != nil {
+		return Response{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
@@ -136,6 +145,148 @@ func readYAMLDocument(path string) (*yaml.Node, error) {
 		return nil, errors.New("parse yaml file: multiple YAML documents are not supported")
 	}
 	return &document, nil
+}
+
+func expandYAMLIncludes(ctx context.Context, document *yaml.Node, sourcePath, repoRoot string, stack map[string]bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if document.Kind != yaml.DocumentNode || len(document.Content) != 1 || document.Content[0] == nil {
+		return errors.New("yaml include: included file must contain exactly one non-empty document")
+	}
+
+	realSource, err := filepath.EvalSymlinks(sourcePath)
+	if err != nil {
+		return fmt.Errorf("yaml include: resolve source path: %w", err)
+	}
+	if stack[realSource] {
+		return fmt.Errorf("yaml include cycle involving %s", realSource)
+	}
+	stack[realSource] = true
+	defer delete(stack, realSource)
+
+	return expandYAMLIncludesInNode(ctx, document.Content[0], realSource, repoRoot, stack, "")
+}
+
+func expandYAMLIncludesInNode(ctx context.Context, node *yaml.Node, sourcePath, repoRoot string, stack map[string]bool, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if node == nil {
+		return fmt.Errorf("yaml include at %s: nil node", displayYAMLPath(path))
+	}
+
+	if node.Tag == includeDirective {
+		return fmt.Errorf("yaml include at %s: %s is valid only as a YAML merge value", displayYAMLPath(path), includeDirective)
+	}
+
+	if node.Kind == yaml.MappingNode {
+		includeIndex := -1
+		for index := 0; index < len(node.Content); index += 2 {
+			key := node.Content[index]
+			value := node.Content[index+1]
+			if key.Value != "<<" || value.Tag != includeDirective {
+				continue
+			}
+			if includeIndex >= 0 {
+				return fmt.Errorf("yaml include at %s: only one %s merge is allowed per mapping", displayYAMLPath(path), includeDirective)
+			}
+			includeIndex = index
+		}
+
+		if includeIndex >= 0 {
+			includeNode := node.Content[includeIndex+1]
+			if includeNode.Kind != yaml.ScalarNode || includeNode.ShortTag() != includeDirective || strings.TrimSpace(includeNode.Value) == "" {
+				return fmt.Errorf("yaml include at %s: %s requires a non-empty scalar path", displayYAMLPath(path), includeDirective)
+			}
+			includePath, err := resolveYAMLInclude(repoRoot, sourcePath, includeNode.Value)
+			if err != nil {
+				return fmt.Errorf("yaml include at %s: %w", displayYAMLPath(path), err)
+			}
+			includedDocument, err := readYAMLDocument(includePath)
+			if err != nil {
+				return fmt.Errorf("yaml include %s: %w", includePath, err)
+			}
+			if err := expandYAMLIncludes(ctx, includedDocument, includePath, repoRoot, stack); err != nil {
+				return err
+			}
+			includedRoot := includedDocument.Content[0]
+			if includedRoot.Kind != yaml.MappingNode {
+				return fmt.Errorf("yaml include at %s: included document root must be a mapping", displayYAMLPath(path))
+			}
+
+			node.Content = append(node.Content[:includeIndex], node.Content[includeIndex+2:]...)
+			aliasProtected, err := validatePublicYAML(includedRoot)
+			if err != nil {
+				return fmt.Errorf("yaml include %s: %w", includePath, err)
+			}
+			merged, err := mergeYAMLNodes(includedRoot, node, path, aliasProtected)
+			if err != nil {
+				return fmt.Errorf("yaml include %s: %w", includePath, err)
+			}
+			*node = *merged
+		}
+	}
+
+	switch node.Kind {
+	case yaml.MappingNode:
+		for index := 0; index < len(node.Content); index += 2 {
+			key := node.Content[index]
+			if err := expandYAMLIncludesInNode(ctx, node.Content[index+1], sourcePath, repoRoot, stack, appendYAMLPath(path, key.Value)); err != nil {
+				return err
+			}
+		}
+	case yaml.SequenceNode:
+		for index, child := range node.Content {
+			if err := expandYAMLIncludesInNode(ctx, child, sourcePath, repoRoot, stack, appendYAMLPath(path, fmt.Sprintf("%d", index))); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func resolveYAMLInclude(repoRoot, sourcePath, includePath string) (string, error) {
+	if repoRoot == "" {
+		return "", errors.New("RepoRoot is required")
+	}
+	if filepath.IsAbs(includePath) {
+		return "", errors.New("include path must be relative")
+	}
+	root, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root: %w", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve repo root symlinks: %w", err)
+	}
+	candidate, err := filepath.Abs(filepath.Join(filepath.Dir(sourcePath), filepath.FromSlash(includePath)))
+	if err != nil {
+		return "", fmt.Errorf("resolve include path: %w", err)
+	}
+	if !pathsafe.Within(root, candidate) {
+		return "", errors.New("include path escapes repo root")
+	}
+	candidate, err = filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve include path symlinks: %w", err)
+	}
+	if !pathsafe.Within(root, candidate) {
+		return "", errors.New("include path escapes repo root")
+	}
+	ext := filepath.Ext(candidate)
+	if !strings.EqualFold(ext, ".yaml") && !strings.EqualFold(ext, ".yml") {
+		return "", errors.New("included file must use a .yaml or .yml extension")
+	}
+	info, err := os.Stat(candidate)
+	if err != nil {
+		return "", fmt.Errorf("inspect include path: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("include path is not a regular file")
+	}
+	return candidate, nil
 }
 
 func validatePublicYAML(root *yaml.Node) (map[*yaml.Node]bool, error) {
@@ -254,6 +405,13 @@ func validateKalipDirective(node *yaml.Node, path string) error {
 		return nil
 	}
 	switch node.Tag {
+	case includeDirective:
+		return fmt.Errorf("yaml directive at %s: %s must be resolved as a YAML merge value", displayYAMLPath(path), node.Tag)
+	case overwriteMapDirective:
+		if node.Kind != yaml.MappingNode {
+			return fmt.Errorf("yaml directive at %s: %s is valid only on a mapping", displayYAMLPath(path), node.Tag)
+		}
+		return nil
 	case mergePositionalArrayDirective, overwriteArrayDirective:
 		if node.Kind != yaml.SequenceNode {
 			return fmt.Errorf("yaml directive at %s: %s is valid only on an array", displayYAMLPath(path), node.Tag)
@@ -362,6 +520,11 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 	overlayKind := yamlStructuralKind(overlay)
 	if baseKind != overlayKind {
 		return nil, fmt.Errorf("yaml merge at %s: structural type mismatch (public %s, overlay %s)", displayYAMLPath(path), baseKind, overlayKind)
+	}
+	if overlay.Tag == overwriteMapDirective {
+		replacement := deepCopyYAMLNode(overlay)
+		preserveYAMLComments(replacement, base)
+		return replacement, nil
 	}
 
 	switch base.Kind {
@@ -487,12 +650,98 @@ func stripKalipDirectives(node *yaml.Node, seen map[*yaml.Node]struct{}) {
 	seen[node] = struct{}{}
 	if node.Tag == mergePositionalArrayDirective || node.Tag == overwriteArrayDirective {
 		node.Tag = "!!seq"
+	} else if node.Tag == overwriteMapDirective {
+		node.Tag = "!!map"
 	}
 	for _, child := range node.Content {
 		stripKalipDirectives(child, seen)
 	}
 	if node.Kind == yaml.AliasNode {
 		stripKalipDirectives(node.Alias, seen)
+	}
+}
+
+func applyYAMLSubstitutions(root *yaml.Node) error {
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil
+	}
+	substitutionsIndex := findYAMLMappingValue(root, "__substitutions")
+	if substitutionsIndex < 0 {
+		return nil
+	}
+
+	substitutionsNode := root.Content[substitutionsIndex]
+	if substitutionsNode.Kind != yaml.MappingNode {
+		return errors.New("yaml substitutions: __substitutions must be a mapping")
+	}
+	substitutions := make(map[string]string, len(substitutionsNode.Content)/2)
+	for index := 0; index < len(substitutionsNode.Content); index += 2 {
+		key := substitutionsNode.Content[index]
+		value := substitutionsNode.Content[index+1]
+		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" || key.Value == "" || strings.ContainsAny(key.Value, "{}") {
+			return errors.New("yaml substitutions: keys must be non-empty strings without braces")
+		}
+		if value.Kind != yaml.ScalarNode || value.ShortTag() != "!!str" {
+			return errors.New("yaml substitutions: values must be strings")
+		}
+		substitutions[key.Value] = value.Value
+	}
+
+	root.Content = append(root.Content[:substitutionsIndex-1], root.Content[substitutionsIndex+1:]...)
+	applyYAMLSubstitutionsToNode(root, substitutions, map[*yaml.Node]struct{}{})
+	return nil
+}
+
+func applyYAMLSubstitutionsToNode(node *yaml.Node, substitutions map[string]string, seen map[*yaml.Node]struct{}) {
+	if node == nil {
+		return
+	}
+	if _, ok := seen[node]; ok {
+		return
+	}
+	seen[node] = struct{}{}
+
+	switch node.Kind {
+	case yaml.MappingNode:
+		for index := 1; index < len(node.Content); index += 2 {
+			applyYAMLSubstitutionsToNode(node.Content[index], substitutions, seen)
+		}
+	case yaml.SequenceNode:
+		for _, child := range node.Content {
+			applyYAMLSubstitutionsToNode(child, substitutions, seen)
+		}
+	case yaml.ScalarNode:
+		if node.ShortTag() == "!!str" {
+			node.Value = substituteYAMLString(node.Value, substitutions)
+		}
+	case yaml.AliasNode:
+		applyYAMLSubstitutionsToNode(node.Alias, substitutions, seen)
+	}
+}
+
+func substituteYAMLString(value string, substitutions map[string]string) string {
+	var output strings.Builder
+	remaining := value
+	for {
+		start := strings.Index(remaining, "${")
+		if start < 0 {
+			output.WriteString(remaining)
+			return output.String()
+		}
+		output.WriteString(remaining[:start])
+		end := strings.IndexByte(remaining[start+2:], '}')
+		if end < 0 {
+			output.WriteString(remaining[start:])
+			return output.String()
+		}
+		end += start + 2
+		key := remaining[start+2 : end]
+		if replacement, ok := substitutions[key]; ok {
+			output.WriteString(replacement)
+		} else {
+			output.WriteString(remaining[start : end+1])
+		}
+		remaining = remaining[end+1:]
 	}
 }
 

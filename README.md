@@ -595,6 +595,52 @@ Kalip serves `.yaml` and `.yml` case-insensitively as structural, typed data.
 The public file must contain exactly one non-empty YAML document. Duplicate
 mapping keys and malformed documents are rejected.
 
+Public YAML mappings can inherit another repo-contained YAML mapping with a
+relative include:
+
+```yaml
+<<: !kalip/include ../common.yaml
+service:
+  name: specialized
+```
+
+Includes are resolved relative to the including file, may be nested, and must
+remain within the repository after symlink resolution. Include cycles fail.
+Local values merge over the included mapping using the same language as secret
+overlays: mappings merge recursively, scalars replace scalars, and colliding
+arrays require `!kalip/merge-positional-array` or `!kalip/overwrite-array` on
+the inherited array. Only the requested file's sibling secret overlay is
+loaded; included files do not load their own overlays.
+
+An overriding public config can replace an inherited mapping instead of
+deep-merging it by tagging the overriding value:
+
+```yaml
+<<: !kalip/include ../common.yaml
+mcp:
+  servers: !kalip/overwrite-map
+    narrow:
+      url: https://narrow.example.test/mcp
+```
+
+`!kalip/overwrite-map` is valid only on an overriding mapping during public
+include merging. Kalip removes the directive from rendered output.
+
+The root `__substitutions` mapping defines final string substitutions:
+
+```yaml
+__substitutions:
+  agent: alice
+message: Hello ${agent}
+```
+
+After includes, secret overlays, and merge directives have been processed,
+Kalip replaces each defined `${key}` token in YAML string values with its
+string value. Substitution is single-pass and verbatim: replacement text is not
+recursively expanded or parsed as YAML. Mapping keys and undefined tokens are
+left unchanged. Kalip removes `__substitutions` immediately before encoding,
+so it never appears in rendered output.
+
 A public YAML file can have one file-specific sibling SOPS overlay. For
 `env/prod/service.yaml`, Kalip recognizes:
 
