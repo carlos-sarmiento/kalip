@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // newTestStore builds a GitStore that discards logs and relaxes the file
@@ -47,7 +48,7 @@ func TestGitStoreUpdatesOriginWhenURLChanges(t *testing.T) {
 	}
 
 	storeTwo := newTestStore(Config{Name: "configs", URL: originTwo, WorkDir: workDir})
-	root, err := storeTwo.Sync(ctx)
+	root, err := syncRoot(ctx, storeTwo)
 	if err != nil {
 		t.Fatalf("sync after url change: %v", err)
 	}
@@ -76,7 +77,7 @@ func TestGitStoreRefSync(t *testing.T) {
 	gitRun(t, origin, "checkout", "main")
 
 	store := newTestStore(Config{Name: "configs", URL: origin, Ref: "feature", WorkDir: workDir})
-	root, err := store.Sync(ctx)
+	root, err := syncRoot(ctx, store)
 	if err != nil {
 		t.Fatalf("ref sync: %v", err)
 	}
@@ -114,7 +115,7 @@ func TestGitStoreRefToNoRefTransition(t *testing.T) {
 
 	// Now the operator removes the ref: sync must recover to default branch.
 	noRefStore := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
-	root, err := noRefStore.Sync(ctx)
+	root, err := syncRoot(ctx, noRefStore)
 	if err != nil {
 		t.Fatalf("no-ref sync after ref sync: %v", err)
 	}
@@ -147,7 +148,7 @@ func TestGitStoreRecoversFromPartialCheckout(t *testing.T) {
 	}
 
 	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
-	got, err := store.Sync(ctx)
+	got, err := syncRoot(ctx, store)
 	if err != nil {
 		t.Fatalf("sync into partial checkout: %v", err)
 	}
@@ -173,7 +174,7 @@ func TestGitStoreRecoversFromCorruptGit(t *testing.T) {
 
 	// First, do a healthy sync.
 	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
-	root, err := store.Sync(ctx)
+	root, err := syncRoot(ctx, store)
 	if err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
@@ -185,7 +186,7 @@ func TestGitStoreRecoversFromCorruptGit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := store.Sync(ctx)
+	got, err := syncRoot(ctx, store)
 	if err != nil {
 		t.Fatalf("sync into corrupt checkout: %v", err)
 	}
@@ -204,14 +205,14 @@ func TestGitStoreRecoversFromMissingOrigin(t *testing.T) {
 	origin := createGitRepo(t, "origin-added")
 
 	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
-	root, err := store.Sync(ctx)
+	root, err := syncRoot(ctx, store)
 	if err != nil {
 		t.Fatalf("initial sync: %v", err)
 	}
 	// Remove the origin remote to simulate a checkout without one.
 	gitRun(t, root, "remote", "remove", "origin")
 
-	got, err := store.Sync(ctx)
+	got, err := syncRoot(ctx, store)
 	if err != nil {
 		t.Fatalf("sync with missing origin: %v", err)
 	}
@@ -330,6 +331,12 @@ func TestGitStoreConcurrentSync(t *testing.T) {
 	}
 }
 
+// syncRoot syncs store and returns only the checkout root.
+func syncRoot(ctx context.Context, store *GitStore) (string, error) {
+	checkout, err := store.Sync(ctx)
+	return checkout.Root, err
+}
+
 func requireGit(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -384,4 +391,225 @@ func gitOutput(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v failed: %v\n%s", args, err, output)
 	}
 	return string(output)
+}
+
+// takeOriginOffline simulates the git server going down by moving the origin
+// repository away. It returns a func that restores it.
+func takeOriginOffline(t *testing.T, origin string) func() {
+	t.Helper()
+	parked := origin + ".offline"
+	if err := os.Rename(origin, parked); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Rename(parked, origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func readConfigValue(t *testing.T, root string) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// TestGitStoreServesLastSyncedCheckoutWhenRemoteDown verifies degraded-mode
+// serving: once a checkout has synced successfully, an unreachable remote must
+// not fail requests; the last synced content is served instead.
+func TestGitStoreServesLastSyncedCheckoutWhenRemoteDown(t *testing.T) {
+	requireGit(t)
+
+	for _, ref := range []string{"", "main"} {
+		t.Run("ref="+ref, func(t *testing.T) {
+			ctx := context.Background()
+			workDir := t.TempDir()
+			origin := createGitRepo(t, "cached")
+
+			store := newTestStore(Config{Name: "configs", URL: origin, Ref: ref, WorkDir: workDir})
+			if _, err := store.Sync(ctx); err != nil {
+				t.Fatalf("initial sync: %v", err)
+			}
+
+			if st := store.Status(); st.State != StateOK || st.LastSuccess.IsZero() {
+				t.Fatalf("status after sync = %+v, want ok with a last success", st)
+			}
+
+			takeOriginOffline(t, origin)
+
+			checkout, err := store.Sync(ctx)
+			if err != nil {
+				t.Fatalf("sync with remote down: %v", err)
+			}
+			if !checkout.Stale {
+				t.Fatal("checkout served with remote down is not marked stale")
+			}
+			if got := readConfigValue(t, checkout.Root); !strings.Contains(got, "cached") {
+				t.Fatalf("config.json = %s, want cached content", got)
+			}
+			if st := store.Status(); st.State != StateStale {
+				t.Fatalf("status with remote down = %+v, want stale", st)
+			}
+
+			// A fresh process (new store, same workDir) must also serve the
+			// on-disk checkout, as after a container restart, and still know
+			// when that checkout last synced.
+			lastSuccess := store.Status().LastSuccess
+			restarted := newTestStore(Config{Name: "configs", URL: origin, Ref: ref, WorkDir: workDir})
+			if _, err := restarted.Sync(ctx); err != nil {
+				t.Fatalf("sync after restart with remote down: %v", err)
+			}
+			if st := restarted.Status(); st.State != StateStale || !st.LastSuccess.Equal(lastSuccess) {
+				t.Fatalf("status after restart = %+v, want stale with last success %v", st, lastSuccess)
+			}
+		})
+	}
+}
+
+// TestGitStoreFailsWhenRemoteDownAndNeverSynced verifies there is no fallback
+// without a previously synced checkout.
+func TestGitStoreFailsWhenRemoteDownAndNeverSynced(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	origin := createGitRepo(t, "never")
+	takeOriginOffline(t, origin)
+
+	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: t.TempDir()})
+	if st := store.Status(); st.State != StatePending {
+		t.Fatalf("status before sync = %+v, want pending", st)
+	}
+	if _, err := store.Sync(ctx); err == nil {
+		t.Fatal("expected sync to fail with no checkout and remote down")
+	}
+	if st := store.Status(); st.State != StateError || !st.LastSuccess.IsZero() {
+		t.Fatalf("status after failed sync = %+v, want error with no last success", st)
+	}
+}
+
+// TestGitStoreDoesNotServeStaleCheckoutForChangedConfig verifies the stale
+// fallback only applies to the URL and ref that were last synced: a checkout
+// of a different ref must not be served as if it were the configured one.
+func TestGitStoreDoesNotServeStaleCheckoutForChangedConfig(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "main-content")
+	gitRun(t, origin, "branch", "feature")
+
+	store := newTestStore(Config{Name: "configs", URL: origin, Ref: "main", WorkDir: workDir})
+	if _, err := store.Sync(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	takeOriginOffline(t, origin)
+
+	changedRef := newTestStore(Config{Name: "configs", URL: origin, Ref: "feature", WorkDir: workDir})
+	if _, err := changedRef.Sync(ctx); err == nil {
+		t.Fatal("expected sync to fail for a ref that was never synced")
+	}
+}
+
+// TestGitStoreResumesSyncWhenRemoteRecovers verifies the backoff window ends
+// and new commits are picked up once the remote is reachable again.
+func TestGitStoreResumesSyncWhenRemoteRecovers(t *testing.T) {
+	requireGit(t)
+
+	ctx := context.Background()
+	workDir := t.TempDir()
+	origin := createGitRepo(t, "before")
+
+	store := newTestStore(Config{Name: "configs", URL: origin, WorkDir: workDir})
+	now := time.Unix(1_700_000_000, 0)
+	store.now = func() time.Time { return now }
+
+	if _, err := store.Sync(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
+	}
+
+	restore := takeOriginOffline(t, origin)
+	if _, err := store.Sync(ctx); err != nil {
+		t.Fatalf("sync with remote down: %v", err)
+	}
+	restore()
+
+	if err := os.WriteFile(filepath.Join(origin, "config.json"), []byte(`{"value":"after"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, origin, "commit", "-am", "after")
+
+	// Still inside the backoff window: the cached checkout is served without
+	// contacting the remote.
+	checkout, err := store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync during backoff: %v", err)
+	}
+	if !checkout.Stale {
+		t.Fatal("checkout served during backoff is not marked stale")
+	}
+	if got := readConfigValue(t, checkout.Root); !strings.Contains(got, "before") {
+		t.Fatalf("config.json during backoff = %s, want before", got)
+	}
+
+	now = now.Add(defaultFetchBackoff + time.Second)
+	checkout, err = store.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync after backoff: %v", err)
+	}
+	if checkout.Stale {
+		t.Fatal("checkout after recovery is still marked stale")
+	}
+	if got := readConfigValue(t, checkout.Root); !strings.Contains(got, "after") {
+		t.Fatalf("config.json after recovery = %s, want after", got)
+	}
+	if st := store.Status(); st.State != StateOK || !st.LastSuccess.Equal(now) {
+		t.Fatalf("status after recovery = %+v, want ok at %v", st, now)
+	}
+}
+
+// TestManagerRunSyncsAndReportsStatus verifies the background refresh syncs
+// repositories without request traffic and that Status reflects the result.
+func TestManagerRunSyncsAndReportsStatus(t *testing.T) {
+	requireGit(t)
+
+	workDir := t.TempDir()
+	good := newTestStore(Config{Name: "b-good", URL: createGitRepo(t, "good"), WorkDir: workDir})
+	missing := createGitRepo(t, "missing")
+	takeOriginOffline(t, missing)
+	bad := newTestStore(Config{Name: "a-bad", URL: missing, WorkDir: workDir})
+	manager := NewManager(map[string]*GitStore{"b-good": good, "a-bad": bad})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		manager.Run(ctx, time.Hour)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		statuses := manager.Status()
+		if statuses[0].State != StatePending && statuses[1].State != StatePending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background sync did not complete: %+v", statuses)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	statuses := manager.Status()
+	if statuses[0].Name != "a-bad" || statuses[0].State != StateError {
+		t.Fatalf("statuses[0] = %+v, want a-bad in error", statuses[0])
+	}
+	if statuses[1].Name != "b-good" || statuses[1].State != StateOK {
+		t.Fatalf("statuses[1] = %+v, want b-good ok", statuses[1])
+	}
 }

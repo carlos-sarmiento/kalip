@@ -23,6 +23,7 @@ const (
 	requestTimeout   = 35 * time.Second
 	maxRenderedBytes = 1024 * 1024
 	maxTokenBytes    = 4096
+	staleHeader      = "X-Kalip-Stale"
 	defaultFileMode  = os.FileMode(0o660)
 	directoryMode    = 0o770
 )
@@ -32,6 +33,8 @@ type stagedFile struct {
 	temporary       string
 	destination     string
 	destinationPath string
+	url             string
+	stale           bool
 }
 
 // Install fetches every configured file before atomically replacing any
@@ -130,6 +133,13 @@ func install(ctx context.Context, cfg Config, client *http.Client, fileMode os.F
 			return fmt.Errorf("sync destination directory for %s: %w", file.destinationPath, err)
 		}
 	}
+	if cfg.Warnings != nil {
+		for _, file := range staged {
+			if file.stale {
+				_, _ = fmt.Fprintf(cfg.Warnings, "kalip-init: warning: %s was served from Kalip's last synced checkout because its Git server was unreachable; the configuration may be out of date\n", file.url)
+			}
+		}
+	}
 	return nil
 }
 
@@ -161,7 +171,8 @@ func stage(ctx context.Context, client *http.Client, file File, token string, fi
 	if err := temporary.Chmod(fileMode); err != nil {
 		return stagedFile{}, fmt.Errorf("set permissions for %s: %w", file.Destination, err)
 	}
-	if err := download(ctx, client, file.URL, token, temporary); err != nil {
+	stale, err := download(ctx, client, file.URL, token, temporary)
+	if err != nil {
 		return stagedFile{}, fmt.Errorf("fetch %s: %w", file.URL, err)
 	}
 	if err := temporary.Sync(); err != nil {
@@ -177,13 +188,15 @@ func stage(ctx context.Context, client *http.Client, file File, token string, fi
 		temporary:       temporaryName,
 		destination:     filepath.Base(file.Destination),
 		destinationPath: file.Destination,
+		url:             file.URL,
+		stale:           stale,
 	}, nil
 }
 
-func download(ctx context.Context, client *http.Client, source, token string, destination io.Writer) error {
+func download(ctx context.Context, client *http.Client, source, token string, destination io.Writer) (bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return errors.New("request could not be created")
+		return false, errors.New("request could not be created")
 	}
 	request.Header.Set("Accept", "application/yaml, text/yaml, application/json, text/plain")
 	request.Header.Set("Authorization", "Bearer "+token)
@@ -192,30 +205,30 @@ func download(ctx context.Context, client *http.Client, source, token string, de
 	response, err := client.Do(request)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return errors.New("request timed out or was canceled")
+			return false, errors.New("request timed out or was canceled")
 		}
-		return errors.New("request failed")
+		return false, errors.New("request failed")
 	}
 	defer response.Body.Close()
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", response.StatusCode)
+		return false, fmt.Errorf("HTTP %d", response.StatusCode)
 	}
 	if response.ContentLength > maxRenderedBytes {
-		return errors.New("response exceeds the 1 MiB limit")
+		return false, errors.New("response exceeds the 1 MiB limit")
 	}
 
 	written, err := io.Copy(destination, io.LimitReader(response.Body, maxRenderedBytes+1))
 	if err != nil {
-		return errors.New("response could not be read")
+		return false, errors.New("response could not be read")
 	}
 	if written == 0 {
-		return errors.New("response is empty")
+		return false, errors.New("response is empty")
 	}
 	if written > maxRenderedBytes {
-		return errors.New("response exceeds the 1 MiB limit")
+		return false, errors.New("response exceeds the 1 MiB limit")
 	}
-	return nil
+	return response.Header.Get(staleHeader) == "true", nil
 }
 
 func readToken(path string) (string, error) {

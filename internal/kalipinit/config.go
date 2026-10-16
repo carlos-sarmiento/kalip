@@ -27,6 +27,9 @@ const (
 // Config is the validated set of rendered files kalip-init will install.
 type Config struct {
 	Files []File
+	// Warnings, when set, receives a line for each file Kalip served from a
+	// stale checkout because its Git server was unreachable.
+	Warnings io.Writer
 }
 
 // File describes one rendered Kalip file and its local destination.

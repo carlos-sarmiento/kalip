@@ -30,7 +30,7 @@ func makeMinimalConfig(t *testing.T, addr string) config.Config {
 			"vault.sops.json",
 		},
 		Repositories: map[string]config.RepositoryConfig{
-			"testrepo": {URL: "https://example.com/repo.git"},
+			"testrepo": {URL: "https://example.invalid/repo.git"},
 		},
 	}
 }

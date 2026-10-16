@@ -1,6 +1,7 @@
 package kalipinit
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -361,5 +362,40 @@ func TestInstallErrorDoesNotLeakToken(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), token) {
 		t.Fatalf("error leaked token: %v", err)
+	}
+}
+
+func TestInstallWarnsWhenKalipServesStaleConfiguration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if strings.HasSuffix(request.URL.Path, "/stale.yaml") {
+			response.Header().Set("X-Kalip-Stale", "true")
+		}
+		_, _ = response.Write([]byte("key: value\n"))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	tokenPath := filepath.Join(root, "token")
+	if err := os.WriteFile(tokenPath, []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var warnings bytes.Buffer
+	err := Install(context.Background(), Config{
+		Files: []File{
+			{URL: server.URL + "/configs/fresh.yaml", Destination: filepath.Join(root, "fresh.yaml"), TokenFile: tokenPath},
+			{URL: server.URL + "/configs/stale.yaml", Destination: filepath.Join(root, "stale.yaml"), TokenFile: tokenPath},
+		},
+		Warnings: &warnings,
+	})
+	if err != nil {
+		t.Fatalf("stale configuration must still install: %v", err)
+	}
+
+	got := warnings.String()
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "/configs/stale.yaml") || !strings.Contains(got, "out of date") {
+		t.Fatalf("warnings = %q, want one line about stale.yaml", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "stale.yaml")); err != nil {
+		t.Fatalf("stale file not installed: %v", err)
 	}
 }

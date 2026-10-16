@@ -95,13 +95,40 @@ required even when `KALIP_TOKEN` is also present. Kalip fails startup rather
 than silently falling back to the global token. This makes scope migrations
 fail closed.
 
-On each request, Kalip syncs the checkout deterministically. With a `ref`
+On each request, and every minute in the background, Kalip syncs the checkout
+deterministically. The background sync also clones each repository at
+startup, before the first request. With a `ref`
 configured, it runs `git fetch origin -- <ref>` followed by
 `git reset --hard FETCH_HEAD`. With no `ref`, it fetches and hard-resets to the
 remote's default branch (`origin/<default>`). Any local modifications to the
 checkout are discarded on every sync; force-pushed upstreams and switching a
 repository between `ref` and no-`ref` recover automatically. A missing,
 partial, or corrupt checkout is detected and re-cloned without operator action.
+
+If the Git server is unreachable, Kalip keeps serving from the checkout on
+disk, provided that checkout was last successfully synced to the currently
+configured `url` and `ref`. Responses may then be stale. Kalip logs
+`git remote unavailable; serving last synced checkout` and skips further
+fetches for 30 seconds, so an outage does not make every request wait.
+Each fetch against an existing checkout is limited to 10 seconds. With no
+previously synced checkout (first run, or after the `url` or `ref` changed),
+an unreachable server still fails the request with `502`. Checkouts survive a
+container restart but not a recreate unless they are on persistent storage.
+With the container image, mount a named volume at `/var/lib/kalip/repos`:
+
+```sh
+docker run -v kalip-repos:/var/lib/kalip/repos ...
+```
+
+The image ships that directory with mode `1777`, so Docker initializes a new
+named volume writable by any runtime UID. Mount only this directory, not all of
+`/var/lib/kalip`, which also holds the SSH private key written by the
+entrypoint. Keep the runtime UID stable across recreations: checkouts are
+owned by the UID that created them.
+
+Responses served from a stale checkout carry the `X-Kalip-Stale: true` header,
+and `/-/status` reports the repository as `stale` (see
+[Health check](#health-check)).
 
 The runtime environment must also provide:
 
@@ -149,6 +176,10 @@ unconditionally before starting the service. If any supported variable is
 present, the helper treats that as an explicit trigger: partial, mixed, invalid,
 fetch, or installation failures remain fatal and never treat a stale file as a
 fallback.
+
+If Kalip answers from a stale checkout (`X-Kalip-Stale: true`) because its Git
+server is unreachable, `kalip-init` still installs the file and prints a warning
+naming the URL, so the degraded state shows up in the consumer's logs.
 
 `kalip-init` does not start or replace the service process. Process startup and
 the final service `exec` belong exclusively to the consumer entrypoint.
@@ -756,6 +787,40 @@ cannot read it with `importstr` or `importbin`.
 ## Health check
 
 `GET /-/healthz` returns `204 No Content` and does not require authentication.
+It is a liveness check only. It keeps returning `204` while the Git server is
+unreachable, so container health checks and routers keep sending traffic to
+instances that can still serve their last synced checkout.
+
+`GET /-/status` reports repository sync health for monitoring. It does not
+require authentication and exposes only repository names, states, and times,
+never URLs or error details. It returns `200 OK` when every repository is `ok`
+and `503 Service Unavailable` otherwise:
+
+```json
+{
+  "status": "degraded",
+  "repositories": [
+    {
+      "name": "agents",
+      "state": "stale",
+      "lastSuccessfulSync": "2026-10-16T12:00:00Z",
+      "lastAttempt": "2026-10-16T12:05:00Z"
+    }
+  ]
+}
+```
+
+| State     | Meaning                                                            |
+| --------- | ------------------------------------------------------------------ |
+| `ok`      | The last sync reached the Git server and succeeded.                |
+| `stale`   | The Git server is unreachable; the last synced checkout is served. |
+| `error`   | The last sync failed and there is no checkout to serve.            |
+| `pending` | No sync has finished since startup.                                |
+
+`lastSuccessfulSync` survives restarts, so it shows how old a stale checkout
+is. Do not use `/-/status` as a load-balancer health check: a Git outage marks
+every instance degraded at once, and removing them all would turn the outage
+into a full Kalip outage. Alert on it instead.
 
 ## Development
 

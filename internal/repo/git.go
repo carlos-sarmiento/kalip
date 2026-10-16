@@ -1,7 +1,10 @@
 package repo
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,8 +13,32 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	// defaultFetchTimeout bounds each network operation against an existing
+	// checkout (fetch, remote default-branch lookup) independently of the
+	// request budget, so an unreachable remote leaves time to serve the last
+	// synced checkout.
+	defaultFetchTimeout = 10 * time.Second
+	// defaultFetchBackoff is how long Sync serves the last synced checkout
+	// without contacting the remote after a failed fetch. It keeps an outage
+	// from making every request (serialized by GitStore.mu) wait for a fetch
+	// timeout.
+	defaultFetchBackoff = 30 * time.Second
+	// commandWaitDelay bounds how long a killed git process may keep its
+	// output pipes open through children (ssh, remote helpers) that outlive it.
+	commandWaitDelay = 5 * time.Second
+	// syncMarkerName is the file under .git recording which URL and ref the
+	// work tree was last successfully synced to.
+	syncMarkerName = "kalip-synced"
+	// refreshTimeout bounds each background sync, which may be an initial
+	// clone.
+	refreshTimeout = 2 * time.Minute
 )
 
 type Config struct {
@@ -21,8 +48,40 @@ type Config struct {
 	WorkDir string
 }
 
+// Checkout is a synced repository work tree.
+type Checkout struct {
+	Root string
+	// Stale reports that the remote could not be reached and Root is the last
+	// successfully synced checkout, which may be out of date.
+	Stale bool
+}
+
 type Store interface {
-	Sync(context.Context, string) (string, error)
+	Sync(context.Context, string) (Checkout, error)
+	Status() []Status
+}
+
+// State summarizes a repository's most recent sync outcome.
+type State string
+
+const (
+	// StatePending means no sync has completed or failed yet.
+	StatePending State = "pending"
+	// StateOK means the last sync reached the remote and succeeded.
+	StateOK State = "ok"
+	// StateStale means the remote was unreachable and the last synced
+	// checkout is being served.
+	StateStale State = "stale"
+	// StateError means the last sync failed and no checkout can be served.
+	StateError State = "error"
+)
+
+// Status is a repository's sync health.
+type Status struct {
+	Name        string
+	State       State
+	LastSuccess time.Time
+	LastAttempt time.Time
 }
 
 type Manager struct {
@@ -39,14 +98,54 @@ func NewManager(stores map[string]*GitStore) *Manager {
 	return &Manager{stores: stores}
 }
 
-func (m *Manager) Sync(ctx context.Context, name string) (string, error) {
+func (m *Manager) Sync(ctx context.Context, name string) (Checkout, error) {
 	// Safe without a lock only because m.stores is immutable after
 	// construction; see the field comment.
 	store, ok := m.stores[name]
 	if !ok {
-		return "", ErrUnknownRepository{name: name}
+		return Checkout{}, ErrUnknownRepository{name: name}
 	}
 	return store.Sync(ctx)
+}
+
+// Status returns every repository's sync health, sorted by name.
+func (m *Manager) Status() []Status {
+	statuses := make([]Status, 0, len(m.stores))
+	for _, store := range m.stores {
+		statuses = append(statuses, store.Status())
+	}
+	sort.Slice(statuses, func(i, j int) bool { return statuses[i].Name < statuses[j].Name })
+	return statuses
+}
+
+// Run syncs every repository immediately and then every interval until ctx is
+// done. This keeps Status current without request traffic and warms new
+// instances. Failures are logged by the stores and reflected in Status.
+func (m *Manager) Run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		m.refresh(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Manager) refresh(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, store := range m.stores {
+		wg.Add(1)
+		go func(store *GitStore) {
+			defer wg.Done()
+			syncCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+			defer cancel()
+			_, _ = store.Sync(syncCtx)
+		}(store)
+	}
+	wg.Wait()
 }
 
 type ErrUnknownRepository struct {
@@ -66,6 +165,18 @@ type GitStore struct {
 	logger *slog.Logger
 	mu     sync.Mutex
 
+	fetchTimeout time.Duration
+	fetchBackoff time.Duration
+	now          func() time.Time
+	// retryFetchAt is guarded by mu. While now() is before it, Sync serves the
+	// last synced checkout without contacting the remote.
+	retryFetchAt time.Time
+
+	// statusMu guards status separately from mu so Status never waits behind
+	// a sync blocked on the remote.
+	statusMu sync.Mutex
+	status   Status
+
 	// allowFileProtocol relaxes the file-transport guard. It is false in
 	// production (bare local paths / file:// are rejected both at config load
 	// and by the git guard below) and set true only by tests that clone from a
@@ -74,8 +185,57 @@ type GitStore struct {
 }
 
 func NewGitStore(cfg Config, logger *slog.Logger) *GitStore {
-	return &GitStore{cfg: cfg, logger: logger}
+	return &GitStore{
+		cfg:          cfg,
+		logger:       logger,
+		fetchTimeout: defaultFetchTimeout,
+		fetchBackoff: defaultFetchBackoff,
+		now:          time.Now,
+		status:       Status{Name: cfg.Name, State: StatePending},
+	}
 }
+
+// Status returns the repository's sync health.
+func (s *GitStore) Status() Status {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	return s.status
+}
+
+// restoreLastSuccess fills in LastSuccess from the sync marker when this
+// process has not synced successfully yet, e.g. after a restart while the
+// remote is down.
+func (s *GitStore) restoreLastSuccess(root string) {
+	info, err := os.Stat(s.syncMarkerPath(root))
+	if err != nil {
+		return
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.status.LastSuccess.IsZero() {
+		s.status.LastSuccess = info.ModTime()
+	}
+}
+
+func (s *GitStore) recordSync(state State, now time.Time) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.status.State = state
+	s.status.LastAttempt = now
+	if state == StateOK {
+		s.status.LastSuccess = now
+	}
+}
+
+// remoteError marks a failure to reach the remote (as opposed to a local git
+// failure), which is the only kind of failure Sync degrades past by serving the
+// last synced checkout.
+type remoteError struct {
+	err error
+}
+
+func (e remoteError) Error() string { return e.err.Error() }
+func (e remoteError) Unwrap() error { return e.err }
 
 // protocolGuards returns the -c flags that disable dangerous git transports for
 // every invocation as defense in depth. URL scheme validation at config load is
@@ -92,11 +252,56 @@ func (s *GitStore) protocolGuards() []string {
 	return guards
 }
 
-func (s *GitStore) Sync(ctx context.Context) (string, error) {
+// Sync brings the checkout up to date with the remote and returns its root.
+//
+// If the remote cannot be reached but the checkout on disk was last
+// successfully synced to the currently configured URL and ref, Sync logs a
+// warning and returns that checkout so requests keep being served in a
+// degraded (possibly stale) state. Further fetches are then skipped for
+// fetchBackoff. Without such a checkout (first run, changed URL or ref, or an
+// unhealthy tree) the failure is returned as before.
+func (s *GitStore) Sync(ctx context.Context) (Checkout, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	root := filepath.Join(s.cfg.WorkDir, "repos", s.cfg.Name)
+
+	if s.now().Before(s.retryFetchAt) && s.hasSyncedCheckout(ctx, root) {
+		return Checkout{Root: root, Stale: true}, nil
+	}
+
+	err := s.sync(ctx, root)
+	if err == nil {
+		now := s.now()
+		s.retryFetchAt = time.Time{}
+		if err := s.writeSyncMarker(root, now); err != nil {
+			s.logger.Warn("record synced checkout failed", "repo", s.cfg.Name, "error", err)
+		}
+		s.recordSync(StateOK, now)
+		return Checkout{Root: root}, nil
+	}
+	if ctx.Err() != nil {
+		// The caller gave up; this says nothing about the remote.
+		return Checkout{}, err
+	}
+
+	var remoteErr remoteError
+	if !errors.As(err, &remoteErr) || !s.hasSyncedCheckout(ctx, root) {
+		s.recordSync(StateError, s.now())
+		return Checkout{}, err
+	}
+	s.retryFetchAt = s.now().Add(s.fetchBackoff)
+	s.recordSync(StateStale, s.now())
+	s.restoreLastSuccess(root)
+	s.logger.Warn("git remote unavailable; serving last synced checkout",
+		"repo", s.cfg.Name,
+		"error", err,
+		"retry_after", s.fetchBackoff,
+	)
+	return Checkout{Root: root, Stale: true}, nil
+}
+
+func (s *GitStore) sync(ctx context.Context, root string) error {
 
 	// MkdirAll creates "<workDir>/repos" with mode 0700. The intended model is
 	// single-UID ownership of workDir at runtime: the container prepares
@@ -107,46 +312,95 @@ func (s *GitStore) Sync(ctx context.Context) (string, error) {
 	// future deployment needs multi-UID reuse of the same repos tree, this mode
 	// must be revisited alongside the workDir ownership story.
 	if err := os.MkdirAll(filepath.Dir(root), 0o700); err != nil {
-		return "", fmt.Errorf("create repositories workdir: %w", err)
+		return fmt.Errorf("create repositories workdir: %w", err)
 	}
 
 	if err := s.ensureCheckout(ctx, root); err != nil {
-		return "", err
+		return err
 	}
 
+	var target string
 	if s.cfg.Ref != "" {
 		// Deterministic, idempotent ref sync: fetch the ref and hard-reset the
 		// working tree to it. reset --hard (rather than checkout FETCH_HEAD)
 		// keeps behaviour uniform with the no-ref path and never leaves stale
 		// working-tree state. The "--" guard stops a ref from being parsed as an
 		// option even though the ref was already validated at config load.
-		if err := s.git(ctx, root, "fetch", "origin", "--", s.cfg.Ref); err != nil {
-			return "", err
+		if err := s.fetch(ctx, root, "origin", "--", s.cfg.Ref); err != nil {
+			return err
 		}
-		if err := s.git(ctx, root, "reset", "--hard", "FETCH_HEAD"); err != nil {
-			return "", err
-		}
+		target = "FETCH_HEAD"
 	} else {
 		// No ref: fetch and hard-reset to the remote's default branch. This is
 		// deterministic and idempotent regardless of prior state (detached HEAD
 		// left by a previous ref sync, force-pushed upstream, etc.), so ref <->
 		// no-ref transitions and rewritten histories never wedge the checkout.
-		if err := s.git(ctx, root, "fetch", "origin"); err != nil {
-			return "", err
+		if err := s.fetch(ctx, root, "origin"); err != nil {
+			return err
 		}
 		branch, err := s.remoteDefaultBranch(ctx, root)
 		if err != nil {
-			return "", err
+			return err
 		}
 		// The reset target ("origin/<branch>") is derived from git's own output,
 		// not from config, so no "--" guard is needed here; `git reset` also
 		// treats an argument after "--" as a pathspec, not a commit.
-		if err := s.git(ctx, root, "reset", "--hard", "origin/"+branch); err != nil {
-			return "", err
-		}
+		target = "origin/" + branch
 	}
 
-	return root, nil
+	if err := s.git(ctx, root, "reset", "--hard", target); err != nil {
+		// The work tree may now be partially reset; never serve it as the
+		// last synced checkout.
+		_ = os.Remove(s.syncMarkerPath(root))
+		return err
+	}
+	return nil
+}
+
+// fetch runs `git fetch <args...>` under fetchTimeout and marks a failure as a
+// remote error.
+func (s *GitStore) fetch(ctx context.Context, root string, args ...string) error {
+	fetchCtx, cancel := context.WithTimeout(ctx, s.fetchTimeout)
+	defer cancel()
+	if err := s.git(fetchCtx, root, append([]string{"fetch"}, args...)...); err != nil {
+		return remoteError{err: err}
+	}
+	return nil
+}
+
+// syncMarker identifies the configured URL and ref. It is a digest so that a
+// credentialed URL is not copied into another file.
+func (s *GitStore) syncMarker() []byte {
+	sum := sha256.Sum256([]byte(s.cfg.URL + "\x00" + s.cfg.Ref))
+	return []byte(hex.EncodeToString(sum[:]) + "\n")
+}
+
+func (s *GitStore) syncMarkerPath(root string) string {
+	return filepath.Join(root, ".git", syncMarkerName)
+}
+
+// writeSyncMarker records a successful sync at now. The marker's modification
+// time is the time of the last successful sync, which survives restarts.
+func (s *GitStore) writeSyncMarker(root string, now time.Time) error {
+	path := s.syncMarkerPath(root)
+	want := s.syncMarker()
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		if err := os.WriteFile(path, want, 0o600); err != nil {
+			return err
+		}
+	}
+	return os.Chtimes(path, now, now)
+}
+
+// hasSyncedCheckout reports whether root is a healthy work tree that was last
+// successfully synced to the configured URL and ref, and so may be served when
+// the remote is unreachable.
+func (s *GitStore) hasSyncedCheckout(ctx context.Context, root string) bool {
+	got, err := os.ReadFile(s.syncMarkerPath(root))
+	if err != nil || !bytes.Equal(got, s.syncMarker()) {
+		return false
+	}
+	return s.isHealthyWorkTree(ctx, root)
 }
 
 // ensureCheckout makes root a valid clone of the configured URL, self-healing
@@ -261,9 +515,11 @@ func (s *GitStore) remoteDefaultBranch(ctx context.Context, root string) (string
 
 	// Fallback: ask the remote for its HEAD branch. This also lets us set the
 	// local remote-HEAD ref so subsequent syncs take the fast path above.
-	out, err := s.output(ctx, "git", append(s.scoped(root), "remote", "show", "origin")...)
+	showCtx, cancel := context.WithTimeout(ctx, s.fetchTimeout)
+	defer cancel()
+	out, err := s.output(showCtx, "git", append(s.scoped(root), "remote", "show", "origin")...)
 	if err != nil {
-		return "", fmt.Errorf("resolve remote default branch: %w", sanitizeGitError(err))
+		return "", remoteError{err: fmt.Errorf("resolve remote default branch: %w", sanitizeGitError(err))}
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
@@ -307,6 +563,7 @@ func (s *GitStore) git0(ctx context.Context, args ...string) error {
 func (s *GitStore) output(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.WaitDelay = commandWaitDelay
 	return cmd.CombinedOutput()
 }
 

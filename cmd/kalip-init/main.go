@@ -65,6 +65,8 @@ func run(arguments []string) int {
 			return exitConfig
 		}
 
+		cfg.Warnings = os.Stderr
+
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if err := kalipinit.InstallWithMode(ctx, cfg, fileMode); err != nil {

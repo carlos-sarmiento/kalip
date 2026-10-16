@@ -26,6 +26,11 @@ import (
 // clients pile up. Adjust via a future config field if needed.
 const maxConcurrentRequests = 64
 
+// repoSyncInterval is how often every repository is synced in the background,
+// independent of requests, so /-/status stays current and a new instance
+// clones before its first request.
+const repoSyncInterval = time.Minute
+
 func main() {
 	flag.Usage = func() {
 		output := flag.CommandLine.Output()
@@ -98,6 +103,17 @@ func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger)
 		}, logger)
 	}
 	repoStore := repo.NewManager(stores)
+
+	syncCtx, stopSync := context.WithCancel(ctx)
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		repoStore.Run(syncCtx, repoSyncInterval)
+	}()
+	defer func() {
+		stopSync()
+		<-syncDone
+	}()
 
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())

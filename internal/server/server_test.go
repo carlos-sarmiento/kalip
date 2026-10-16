@@ -10,21 +10,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlos-sarmiento/kalip/internal/render"
 	"github.com/carlos-sarmiento/kalip/internal/repo"
 	"gopkg.in/yaml.v3"
 )
 
-type fakeRepo struct{ roots map[string]string }
+type fakeRepo struct {
+	roots    map[string]string
+	stale    bool
+	statuses []repo.Status
+}
 
-func (f fakeRepo) Sync(_ context.Context, name string) (string, error) {
+func (f fakeRepo) Sync(_ context.Context, name string) (repo.Checkout, error) {
 	root, ok := f.roots[name]
 	if !ok {
-		return "", repo.ErrUnknownRepository{}
+		return repo.Checkout{}, repo.ErrUnknownRepository{}
 	}
-	return root, nil
+	return repo.Checkout{Root: root, Stale: f.stale}, nil
 }
+
+func (f fakeRepo) Status() []repo.Status { return f.statuses }
 
 type fakeVault struct{ value any }
 
@@ -666,5 +673,111 @@ func writeTestFile(t *testing.T, root, relPath, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Degraded mode: stale responses and sync status
+// ---------------------------------------------------------------------------
+
+func newStatusTestServer(f fakeRepo) *Server {
+	registry := render.NewRegistry()
+	registry.Register(render.NewJSONRenderer())
+	return New(Config{Token: "test-token"}, f, fakeVault{value: map[string]any{}}, registry, discardLogger())
+}
+
+func TestServeHTTPMarksStaleResponses(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "config.json", `{"ok": true}`)
+
+	for _, stale := range []bool{false, true} {
+		srv := newStatusTestServer(fakeRepo{roots: map[string]string{"configs": root}, stale: stale})
+		req := httptest.NewRequest(http.MethodGet, "/configs/config.json", nil)
+		req.Header.Set("Authorization", "Bearer test-token")
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+
+		if res.Code != http.StatusOK {
+			t.Fatalf("stale=%v: status = %d, want 200", stale, res.Code)
+		}
+		got := res.Header().Get("X-Kalip-Stale")
+		if stale && got != "true" {
+			t.Fatalf("X-Kalip-Stale = %q, want true", got)
+		}
+		if !stale && got != "" {
+			t.Fatalf("X-Kalip-Stale = %q on a fresh response, want unset", got)
+		}
+	}
+}
+
+func TestStatusReportsRepositoryHealth(t *testing.T) {
+	synced := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name     string
+		statuses []repo.Status
+		wantCode int
+		want     string
+	}{
+		{
+			name:     "all ok",
+			statuses: []repo.Status{{Name: "agents", State: repo.StateOK, LastSuccess: synced, LastAttempt: synced}},
+			wantCode: http.StatusOK,
+			want:     `{"status":"ok","repositories":[{"name":"agents","state":"ok","lastSuccessfulSync":"2026-10-16T12:00:00Z","lastAttempt":"2026-10-16T12:00:00Z"}]}`,
+		},
+		{
+			name: "stale",
+			statuses: []repo.Status{
+				{Name: "agents", State: repo.StateStale, LastSuccess: synced, LastAttempt: synced.Add(time.Minute)},
+				{Name: "other", State: repo.StateOK, LastSuccess: synced, LastAttempt: synced},
+			},
+			wantCode: http.StatusServiceUnavailable,
+			want:     `{"status":"degraded","repositories":[{"name":"agents","state":"stale","lastSuccessfulSync":"2026-10-16T12:00:00Z","lastAttempt":"2026-10-16T12:01:00Z"},{"name":"other","state":"ok","lastSuccessfulSync":"2026-10-16T12:00:00Z","lastAttempt":"2026-10-16T12:00:00Z"}]}`,
+		},
+		{
+			name:     "never synced",
+			statuses: []repo.Status{{Name: "agents", State: repo.StatePending}},
+			wantCode: http.StatusServiceUnavailable,
+			want:     `{"status":"degraded","repositories":[{"name":"agents","state":"pending","lastSuccessfulSync":null,"lastAttempt":null}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newStatusTestServer(fakeRepo{statuses: tc.statuses})
+
+			// No Authorization header: the endpoint is for monitors.
+			res := httptest.NewRecorder()
+			srv.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/-/status", nil))
+			if res.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", res.Code, tc.wantCode)
+			}
+			if got := strings.TrimSpace(res.Body.String()); got != tc.want {
+				t.Fatalf("body = %s\nwant   %s", got, tc.want)
+			}
+			if ct := res.Header().Get("Content-Type"); ct != "application/json" {
+				t.Fatalf("Content-Type = %q", ct)
+			}
+
+			head := httptest.NewRecorder()
+			srv.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/-/status", nil))
+			if head.Code != tc.wantCode || head.Body.Len() != 0 {
+				t.Fatalf("HEAD: status = %d, body len = %d", head.Code, head.Body.Len())
+			}
+
+			// Liveness is unaffected by sync health.
+			live := httptest.NewRecorder()
+			srv.ServeHTTP(live, httptest.NewRequest(http.MethodGet, "/-/healthz", nil))
+			if live.Code != http.StatusNoContent {
+				t.Fatalf("healthz = %d, want 204 regardless of sync health", live.Code)
+			}
+		})
+	}
+}
+
+func TestStatusPOSTReturns405(t *testing.T) {
+	srv := newStatusTestServer(fakeRepo{})
+	res := httptest.NewRecorder()
+	srv.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/-/status", nil))
+	if res.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", res.Code)
 	}
 }

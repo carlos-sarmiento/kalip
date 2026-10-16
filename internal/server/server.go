@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -46,8 +47,9 @@ func New(cfg Config, repoStore repo.Store, vaultLoader vault.Loader, registry *r
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	status := http.StatusOK
+	stale := false
 	defer func() {
-		s.logger.Info("request complete", "method", r.Method, "path", r.URL.Path, "status", status, "duration", time.Since(start))
+		s.logger.Info("request complete", "method", r.Method, "path", r.URL.Path, "status", status, "stale", stale, "duration", time.Since(start))
 	}()
 
 	// Method check is now above the healthz branch so POST/PUT to /-/healthz
@@ -58,9 +60,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// /-/healthz is liveness only and stays 204 while the Git server is down,
+	// so container health checks and the router keep serving instances that
+	// can still answer from their last synced checkout. Sync health is
+	// reported separately by /-/status.
 	if r.URL.Path == "/-/healthz" {
 		w.WriteHeader(http.StatusNoContent)
 		status = http.StatusNoContent
+		return
+	}
+
+	if r.URL.Path == "/-/status" {
+		status = s.serveStatus(w, r)
 		return
 	}
 
@@ -91,7 +102,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	repoRoot, err := s.repo.Sync(ctx, repoName)
+	checkout, err := s.repo.Sync(ctx, repoName)
 	if err != nil {
 		var unknown repo.ErrUnknownRepository
 		if errors.As(err, &unknown) {
@@ -104,6 +115,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("repo sync failed", "repo", repoName, "error", err)
 		return
 	}
+	repoRoot := checkout.Root
+	stale = checkout.Stale
 
 	absPath, err := resolveRepoPath(repoRoot, relPath)
 	if err != nil {
@@ -179,9 +192,69 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Kalip-Repo", repoName)
 	w.Header().Set("X-Kalip-Renderer", renderer.Name())
+	if stale {
+		w.Header().Set("X-Kalip-Stale", "true")
+	}
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(resp.Body)
 	}
+}
+
+type statusResponse struct {
+	Status       string             `json:"status"`
+	Repositories []repositoryStatus `json:"repositories"`
+}
+
+type repositoryStatus struct {
+	Name               string     `json:"name"`
+	State              repo.State `json:"state"`
+	LastSuccessfulSync *time.Time `json:"lastSuccessfulSync"`
+	LastAttempt        *time.Time `json:"lastAttempt"`
+}
+
+// serveStatus reports every repository's sync health without authentication,
+// so monitors can poll it. It answers 200 when every repository is "ok" and
+// 503 otherwise. It exposes only repository names, states, and times; never
+// URLs or error details.
+func (s *Server) serveStatus(w http.ResponseWriter, r *http.Request) int {
+	resp := statusResponse{Status: "ok", Repositories: []repositoryStatus{}}
+	for _, st := range s.repo.Status() {
+		if st.State != repo.StateOK {
+			resp.Status = "degraded"
+		}
+		resp.Repositories = append(resp.Repositories, repositoryStatus{
+			Name:               st.Name,
+			State:              st.State,
+			LastSuccessfulSync: optionalTime(st.LastSuccess),
+			LastAttempt:        optionalTime(st.LastAttempt),
+		})
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, "failed to encode status", http.StatusInternalServerError)
+		return http.StatusInternalServerError
+	}
+
+	code := http.StatusOK
+	if resp.Status != "ok" {
+		code = http.StatusServiceUnavailable
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(append(body, '\n'))
+	}
+	return code
+}
+
+func optionalTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
 }
 
 // authorized checks the Bearer token using constant-time comparison of SHA-256
