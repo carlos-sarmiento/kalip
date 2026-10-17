@@ -130,6 +130,10 @@ Responses served from a stale checkout carry the `X-Kalip-Stale: true` header,
 and `/-/status` reports the repository as `stale` (see
 [Health check](#health-check)).
 
+Every response Kalip produces, errors included, carries `X-Kalip: 1`. Clients
+use it to tell an answer from Kalip, which every instance gives identically,
+from an error raised in front of an instance that is down.
+
 The runtime environment must also provide:
 
 - `git`
@@ -177,9 +181,23 @@ present, the helper treats that as an explicit trigger: partial, mixed, invalid,
 fetch, or installation failures remain fatal and never treat a stale file as a
 fallback.
 
-If Kalip answers from a stale checkout (`X-Kalip-Stale: true`) because its Git
-server is unreachable, `kalip-init` still installs the file and prints a warning
-naming the URL, so the degraded state shows up in the consumer's logs.
+Kalip can run as several interchangeable instances behind one DNS name.
+`kalip-init` resolves every address for the URL's host and tries them in random
+order, keeping the host name for TLS verification:
+
+- A connection failure, a timeout, a `5xx`, or any non-`2xx` response without
+  Kalip's `X-Kalip` header (for example a reverse proxy's `404` for an instance
+  that is down) moves on to the next address, with a warning.
+- A `4xx` from Kalip itself, such as `401` or `404`, is the same on every
+  instance and fails immediately.
+- A response from a stale checkout (`X-Kalip-Stale: true`) is kept while the
+  remaining addresses are tried for a fresh one. If none is fresh, `kalip-init`
+  installs the stale file and prints a warning naming the URL, so the degraded
+  state shows up in the consumer's logs.
+
+Each address gets its own 35-second budget, and connecting to one is limited to
+5 seconds. With an HTTP proxy configured for the URL, the request goes through
+the proxy without trying individual addresses.
 
 `kalip-init` does not start or replace the service process. Process startup and
 the final service `exec` belong exclusively to the consumer entrypoint.

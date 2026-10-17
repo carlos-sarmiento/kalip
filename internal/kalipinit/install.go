@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -51,13 +50,7 @@ func InstallWithMode(ctx context.Context, cfg Config, fileMode os.FileMode) erro
 	if err := validateFileMode(fileMode); err != nil {
 		return err
 	}
-	client := &http.Client{
-		Timeout: requestTimeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	return install(ctx, cfg, client, fileMode)
+	return install(ctx, cfg, newFetcher(cfg.Warnings), fileMode)
 }
 
 // ParseFileMode parses the safe octal modes accepted by the command-line
@@ -86,7 +79,7 @@ func validateFileMode(fileMode os.FileMode) error {
 	}
 }
 
-func install(ctx context.Context, cfg Config, client *http.Client, fileMode os.FileMode) error {
+func install(ctx context.Context, cfg Config, fetch fetcher, fileMode os.FileMode) error {
 	if len(cfg.Files) == 0 {
 		return errors.New("no files configured")
 	}
@@ -115,7 +108,7 @@ func install(ctx context.Context, cfg Config, client *http.Client, fileMode os.F
 			credentials[file.TokenFile] = token
 		}
 
-		prepared, err := stage(ctx, client, file, token, fileMode)
+		prepared, err := stage(ctx, fetch, file, token, fileMode)
 		if err != nil {
 			return err
 		}
@@ -143,7 +136,7 @@ func install(ctx context.Context, cfg Config, client *http.Client, fileMode os.F
 	return nil
 }
 
-func stage(ctx context.Context, client *http.Client, file File, token string, fileMode os.FileMode) (stagedFile, error) {
+func stage(ctx context.Context, fetch fetcher, file File, token string, fileMode os.FileMode) (stagedFile, error) {
 	directory := filepath.Dir(file.Destination)
 	directoryFile, err := openOrCreateDirectory(directory)
 	if err != nil {
@@ -171,9 +164,12 @@ func stage(ctx context.Context, client *http.Client, file File, token string, fi
 	if err := temporary.Chmod(fileMode); err != nil {
 		return stagedFile{}, fmt.Errorf("set permissions for %s: %w", file.Destination, err)
 	}
-	stale, err := download(ctx, client, file.URL, token, temporary)
+	body, stale, err := fetch.download(ctx, file.URL, token)
 	if err != nil {
 		return stagedFile{}, fmt.Errorf("fetch %s: %w", file.URL, err)
+	}
+	if _, err := temporary.Write(body); err != nil {
+		return stagedFile{}, fmt.Errorf("write %s: %w", file.Destination, err)
 	}
 	if err := temporary.Sync(); err != nil {
 		return stagedFile{}, fmt.Errorf("flush %s: %w", file.Destination, err)
@@ -191,44 +187,6 @@ func stage(ctx context.Context, client *http.Client, file File, token string, fi
 		url:             file.URL,
 		stale:           stale,
 	}, nil
-}
-
-func download(ctx context.Context, client *http.Client, source, token string, destination io.Writer) (bool, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
-	if err != nil {
-		return false, errors.New("request could not be created")
-	}
-	request.Header.Set("Accept", "application/yaml, text/yaml, application/json, text/plain")
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("User-Agent", "kalip-init/1")
-
-	response, err := client.Do(request)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return false, errors.New("request timed out or was canceled")
-		}
-		return false, errors.New("request failed")
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return false, fmt.Errorf("HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength > maxRenderedBytes {
-		return false, errors.New("response exceeds the 1 MiB limit")
-	}
-
-	written, err := io.Copy(destination, io.LimitReader(response.Body, maxRenderedBytes+1))
-	if err != nil {
-		return false, errors.New("response could not be read")
-	}
-	if written == 0 {
-		return false, errors.New("response is empty")
-	}
-	if written > maxRenderedBytes {
-		return false, errors.New("response exceeds the 1 MiB limit")
-	}
-	return response.Header.Get(staleHeader) == "true", nil
 }
 
 func readToken(path string) (string, error) {

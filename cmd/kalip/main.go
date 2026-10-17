@@ -202,6 +202,9 @@ func concurrencyLimitMiddleware(h http.Handler, n int, logger *slog.Logger) http
 			defer func() { <-sem }()
 			h.ServeHTTP(w, r)
 		default:
+			// Mark the rejection as Kalip's own (see server.ServeHTTP) so
+			// clients retry another instance.
+			w.Header().Set("X-Kalip", "1")
 			logger.Warn("concurrency limit reached, rejecting request",
 				"remote_addr", r.RemoteAddr,
 				"method", r.Method,

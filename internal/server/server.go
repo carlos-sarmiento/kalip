@@ -44,7 +44,13 @@ func New(cfg Config, repoStore repo.Store, vaultLoader vault.Loader, registry *r
 	return &Server{cfg: cfg, repo: repoStore, vault: vaultLoader, renderer: registry, logger: logger}
 }
 
+// kalipHeader marks every response Kalip itself produces, errors included, so
+// clients can tell a Kalip answer (the same on every instance) from a reverse
+// proxy error in front of an instance that is down (worth retrying elsewhere).
+const kalipHeader = "X-Kalip"
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(kalipHeader, "1")
 	start := time.Now()
 	status := http.StatusOK
 	stale := false

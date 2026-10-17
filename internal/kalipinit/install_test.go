@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -334,9 +336,10 @@ func TestInstallHonorsClientTimeout(t *testing.T) {
 	}
 	err := install(context.Background(), Config{Files: []File{{
 		URL: server.URL + "/config.yaml", Destination: filepath.Join(root, "config.yaml"), TokenFile: tokenPath,
-	}}}, &http.Client{
-		Timeout:       10 * time.Millisecond,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}}}, fetcher{
+		attemptTimeout: 10 * time.Millisecond,
+		resolve:        resolveEndpoints,
+		shuffle:        func([]string) {},
 	}, defaultFileMode)
 	if err == nil || (!strings.Contains(err.Error(), "request failed") && !strings.Contains(err.Error(), "timed out")) {
 		t.Fatalf("error = %v", err)
@@ -397,5 +400,162 @@ func TestInstallWarnsWhenKalipServesStaleConfiguration(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "stale.yaml")); err != nil {
 		t.Fatalf("stale file not installed: %v", err)
+	}
+}
+
+// kalipServer is a test Kalip instance. It returns status and body and, when
+// fromKalip is set, the X-Kalip header the real server puts on every
+// response; without it the server behaves like a reverse proxy in front of a
+// missing instance.
+type kalipServer struct {
+	status    int
+	body      string
+	fromKalip bool
+	stale     bool
+	hits      atomic.Int32
+}
+
+func (k *kalipServer) start(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		k.hits.Add(1)
+		if k.fromKalip {
+			response.Header().Set("X-Kalip", "1")
+		}
+		if k.stale {
+			response.Header().Set("X-Kalip-Stale", "true")
+		}
+		response.WriteHeader(k.status)
+		_, _ = response.Write([]byte(k.body))
+	}))
+	t.Cleanup(server.Close)
+	return server.Listener.Addr().String()
+}
+
+// installAcross installs one file from a hostname that resolves, in order, to
+// the given endpoints.
+func installAcross(t *testing.T, endpoints []string) (string, string, error) {
+	t.Helper()
+	root := t.TempDir()
+	tokenPath := filepath.Join(root, "token")
+	if err := os.WriteFile(tokenPath, []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(root, "config.yaml")
+	var warnings bytes.Buffer
+	err := install(context.Background(), Config{Files: []File{{
+		URL: "http://kalip.test/agents/config.yaml", Destination: destination, TokenFile: tokenPath,
+	}}, Warnings: &warnings}, fetcher{
+		attemptTimeout: 5 * time.Second,
+		resolve: func(context.Context, *url.URL) ([]string, error) {
+			return append([]string(nil), endpoints...), nil
+		},
+		shuffle:  func([]string) {},
+		warnings: &warnings,
+	}, defaultFileMode)
+	body, _ := os.ReadFile(destination)
+	return string(body), warnings.String(), err
+}
+
+func closedEndpoint(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := listener.Addr().String()
+	_ = listener.Close()
+	return endpoint
+}
+
+func TestInstallFailsOverPastUnavailableInstances(t *testing.T) {
+	cases := map[string]*kalipServer{
+		"proxy 404 without Kalip": {status: http.StatusNotFound, body: "404 page not found"},
+		"proxy 502 without Kalip": {status: http.StatusBadGateway},
+		"Kalip 502":               {status: http.StatusBadGateway, fromKalip: true},
+		"Kalip 503":               {status: http.StatusServiceUnavailable, fromKalip: true},
+	}
+	for name, bad := range cases {
+		t.Run(name, func(t *testing.T) {
+			good := &kalipServer{status: http.StatusOK, body: "key: value\n", fromKalip: true}
+			body, warnings, err := installAcross(t, []string{bad.start(t), good.start(t)})
+			if err != nil {
+				t.Fatalf("install: %v", err)
+			}
+			if body != "key: value\n" {
+				t.Fatalf("installed %q", body)
+			}
+			if bad.hits.Load() != 1 || good.hits.Load() != 1 {
+				t.Fatalf("hits bad=%d good=%d, want 1 each", bad.hits.Load(), good.hits.Load())
+			}
+			if !strings.Contains(warnings, "trying another Kalip address") {
+				t.Fatalf("warnings = %q, want a failover warning", warnings)
+			}
+		})
+	}
+}
+
+func TestInstallFailsOverPastUnreachableAddress(t *testing.T) {
+	good := &kalipServer{status: http.StatusOK, body: "key: value\n", fromKalip: true}
+	if _, _, err := installAcross(t, []string{closedEndpoint(t), good.start(t)}); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if good.hits.Load() != 1 {
+		t.Fatalf("good hits = %d, want 1", good.hits.Load())
+	}
+}
+
+// TestInstallStopsOnAuthoritativeKalipError verifies a 4xx from Kalip itself,
+// which every instance would return, is not retried elsewhere.
+func TestInstallStopsOnAuthoritativeKalipError(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound} {
+		bad := &kalipServer{status: status, fromKalip: true}
+		other := &kalipServer{status: http.StatusOK, body: "key: value\n", fromKalip: true}
+		_, _, err := installAcross(t, []string{bad.start(t), other.start(t)})
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+			t.Fatalf("status %d: error = %v", status, err)
+		}
+		if other.hits.Load() != 0 {
+			t.Fatalf("status %d: another instance was tried", status)
+		}
+	}
+}
+
+func TestInstallPrefersFreshOverStaleInstance(t *testing.T) {
+	stale := &kalipServer{status: http.StatusOK, body: "old: true\n", fromKalip: true, stale: true}
+	fresh := &kalipServer{status: http.StatusOK, body: "new: true\n", fromKalip: true}
+	body, warnings, err := installAcross(t, []string{stale.start(t), fresh.start(t)})
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if body != "new: true\n" {
+		t.Fatalf("installed %q, want the fresh body", body)
+	}
+	if strings.Contains(warnings, "out of date") {
+		t.Fatalf("stale warning printed although a fresh copy was installed: %q", warnings)
+	}
+}
+
+func TestInstallFallsBackToStaleWhenNoFreshInstance(t *testing.T) {
+	stale := &kalipServer{status: http.StatusOK, body: "old: true\n", fromKalip: true, stale: true}
+	down := &kalipServer{status: http.StatusNotFound}
+	body, warnings, err := installAcross(t, []string{stale.start(t), down.start(t)})
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if body != "old: true\n" {
+		t.Fatalf("installed %q, want the stale body", body)
+	}
+	if !strings.Contains(warnings, "out of date") {
+		t.Fatalf("warnings = %q, want a stale warning", warnings)
+	}
+}
+
+func TestInstallReportsWhenEveryAddressFails(t *testing.T) {
+	one := &kalipServer{status: http.StatusNotFound}
+	two := &kalipServer{status: http.StatusBadGateway, fromKalip: true}
+	_, _, err := installAcross(t, []string{one.start(t), two.start(t)})
+	if err == nil || !strings.Contains(err.Error(), "all 2 Kalip addresses failed; last: HTTP 502") {
+		t.Fatalf("error = %v", err)
 	}
 }

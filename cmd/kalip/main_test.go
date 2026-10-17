@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -123,5 +124,16 @@ func TestRunCleanShutdownViaContext(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("runWithContext did not return within 15 s after context cancel")
+	}
+}
+
+// TestConcurrencyLimitRejectionIsMarkedAsKalip verifies the 503 returned when
+// saturated carries X-Kalip, so kalip-init retries another instance.
+func TestConcurrencyLimitRejectionIsMarkedAsKalip(t *testing.T) {
+	handler := concurrencyLimitMiddleware(http.NotFoundHandler(), 0, testLogger())
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/agents/config.yaml", nil))
+	if res.Code != http.StatusServiceUnavailable || res.Header().Get("X-Kalip") != "1" {
+		t.Fatalf("status = %d, X-Kalip = %q", res.Code, res.Header().Get("X-Kalip"))
 	}
 }

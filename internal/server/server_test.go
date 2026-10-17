@@ -781,3 +781,34 @@ func TestStatusPOSTReturns405(t *testing.T) {
 		t.Fatalf("status = %d, want 405", res.Code)
 	}
 }
+
+func TestEveryResponseCarriesKalipHeader(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "config.json", `{"ok": true}`)
+	srv := newTestServer(root)
+
+	cases := []struct {
+		method, path, token string
+		want                int
+	}{
+		{http.MethodGet, "/configs/config.json", "test-token", http.StatusOK},
+		{http.MethodGet, "/configs/config.json", "", http.StatusUnauthorized},
+		{http.MethodGet, "/configs/missing.json", "test-token", http.StatusNotFound},
+		{http.MethodPost, "/configs/config.json", "test-token", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/-/healthz", "", http.StatusNoContent},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		if res.Code != tc.want {
+			t.Fatalf("%s %s: status = %d, want %d", tc.method, tc.path, res.Code, tc.want)
+		}
+		if res.Header().Get("X-Kalip") != "1" {
+			t.Fatalf("%s %s: missing X-Kalip header", tc.method, tc.path)
+		}
+	}
+}
