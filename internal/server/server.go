@@ -81,6 +81,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == openAPIPath {
+		serveOpenAPI(w, r)
+		return
+	}
+
 	repoName, relPath, err := cleanRequestPath(r.URL)
 	if err != nil {
 		status = http.StatusBadRequest

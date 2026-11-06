@@ -1,0 +1,243 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Kalip",
+    "version": "1",
+    "description": "Serves rendered configuration files from Git repositories. Every response carries X-Kalip: 1. Only GET and HEAD are accepted; any other method answers 405."
+  },
+  "paths": {
+    "/-/healthz": {
+      "get": {
+        "operationId": "health",
+        "summary": "Liveness; stays 204 while the Git server is down",
+        "responses": {
+          "204": {
+            "description": "Live"
+          }
+        }
+      }
+    },
+    "/-/status": {
+      "get": {
+        "operationId": "status",
+        "summary": "Sync health of every repository (names, states and times only)",
+        "responses": {
+          "200": {
+            "description": "Every repository is ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "At least one repository is not ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/{repository}/{path}": {
+      "get": {
+        "operationId": "renderFile",
+        "summary": "Render one file of a configured repository",
+        "description": "The renderer is chosen by the file extension. YAML files have their encrypted SOPS overlay merged; Jsonnet files are evaluated. Scoped credentials authorize exact paths or path prefixes.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Configured repository key"
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "File path inside the repository; may contain slashes"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rendered file",
+            "headers": {
+              "X-Kalip-Repo": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Kalip-Renderer": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Kalip-Stale": {
+                "description": "true when served from the last synced checkout",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "application/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "No renderer for this file type",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Repository sync failed",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "Status": {
+        "type": "object",
+        "required": [
+          "status",
+          "repositories"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded"
+            ]
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "state",
+                "lastSuccessfulSync",
+                "lastAttempt"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "ok",
+                    "stale",
+                    "error"
+                  ]
+                },
+                "lastSuccessfulSync": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "lastAttempt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

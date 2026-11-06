@@ -840,6 +840,13 @@ is. Do not use `/-/status` as a load-balancer health check: a Git outage marks
 every instance degraded at once, and removing them all would turn the outage
 into a full Kalip outage. Alert on it instead.
 
+## OpenAPI document
+
+`GET /.well-known/openapi.json` (and `HEAD`) serves the OpenAPI 3.1 document
+for `/-/healthz`, `/-/status` and the file route without authentication, with
+`Cache-Control: public, max-age=300`. Other methods answer `405`, as on every
+Kalip path, and nearby paths are ordinary file paths that need a token.
+
 ## Development
 
 ```sh
