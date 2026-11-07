@@ -60,7 +60,7 @@ custom: !example/value preserved
 		t.Fatalf("ContentType = %q", response.ContentType)
 	}
 	body := string(response.Body)
-	if strings.Contains(body, "!kalip/") {
+	if strings.Contains(body, "!kalip/") || strings.Contains(body, "!!seq") {
 		t.Fatalf("rendered directives were not stripped:\n%s", body)
 	}
 	if !strings.Contains(body, "!example/value preserved") {
@@ -662,6 +662,9 @@ func decodeYAMLResponse(t *testing.T, response Response) map[string]any {
 	t.Helper()
 	if strings.Contains(string(response.Body), "!kalip/") {
 		t.Fatalf("directive leaked into output:\n%s", response.Body)
+	}
+	if strings.Contains(string(response.Body), "!!seq") || strings.Contains(string(response.Body), "!!map") {
+		t.Fatalf("stripped directive left an explicit tag:\n%s", response.Body)
 	}
 	var got map[string]any
 	if err := yaml.Unmarshal(response.Body, &got); err != nil {

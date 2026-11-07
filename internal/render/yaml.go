@@ -658,10 +658,14 @@ func stripKalipDirectives(node *yaml.Node, seen map[*yaml.Node]struct{}) {
 		return
 	}
 	seen[node] = struct{}{}
+	// Clearing TaggedStyle lets the encoder treat the default tag as implicit
+	// instead of printing an explicit !!seq or !!map.
 	if node.Tag == appendArrayDirective || node.Tag == mergePositionalArrayDirective || node.Tag == overwriteArrayDirective {
 		node.Tag = "!!seq"
+		node.Style &^= yaml.TaggedStyle
 	} else if node.Tag == overwriteMapDirective {
 		node.Tag = "!!map"
+		node.Style &^= yaml.TaggedStyle
 	}
 	for _, child := range node.Content {
 		stripKalipDirectives(child, seen)
