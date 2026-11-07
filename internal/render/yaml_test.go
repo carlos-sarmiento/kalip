@@ -482,6 +482,7 @@ func TestYAMLDirectiveValidation(t *testing.T) {
 		message string
 	}{
 		{name: "non-array", public: "value: !kalip/overwrite-array public\n", message: "valid only on an array"},
+		{name: "append-non-array", public: "value: !kalip/append-array {key: public}\n", message: "valid only on an array"},
 		{name: "overwrite-map-on-array", public: "value: !kalip/overwrite-map [one]\n", message: "valid only on a mapping"},
 		{name: "unknown", public: "value: !kalip/merge-array [one]\n", message: "unknown directive !kalip/merge-array"},
 	} {
@@ -594,6 +595,7 @@ func TestYAMLOverlayRejectsDirectivesAndDuplicateKeys(t *testing.T) {
 		message string
 	}{
 		{name: "directive", overlay: "value: !kalip/overwrite-array [secret]\n", message: "Kalip directives are not allowed"},
+		{name: "append-directive", overlay: "value: !kalip/append-array [secret]\n", message: "Kalip directives are not allowed"},
 		{name: "duplicate", overlay: "value: one\nvalue: two\n", message: "duplicate mapping key"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -654,4 +656,145 @@ func TestYAMLRendererPropagatesOverlayLoaderError(t *testing.T) {
 	if !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
 	}
+}
+
+func decodeYAMLResponse(t *testing.T, response Response) map[string]any {
+	t.Helper()
+	if strings.Contains(string(response.Body), "!kalip/") {
+		t.Fatalf("directive leaked into output:\n%s", response.Body)
+	}
+	var got map[string]any
+	if err := yaml.Unmarshal(response.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func assertYAMLStrings(t *testing.T, value any, want ...string) {
+	t.Helper()
+	items, ok := value.([]any)
+	if !ok || len(items) != len(want) {
+		t.Fatalf("items = %#v, want %q", value, want)
+	}
+	for index := range want {
+		if items[index] != want[index] {
+			t.Fatalf("items = %#v, want %q", value, want)
+		}
+	}
+}
+
+func TestYAMLIncludeAppendArrayKeepsInheritedFirstAndDuplicates(t *testing.T) {
+	response, _, err := renderYAMLIncludeFixture(t, `
+homebrew:
+  formulae: !kalip/append-array [git, jq]
+  taps: [inherited]
+`, `
+homebrew:
+  formulae: [jq, ripgrep]
+kit:
+  packages: [agent]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeYAMLResponse(t, response)
+	homebrew := got["homebrew"].(map[string]any)
+	assertYAMLStrings(t, homebrew["formulae"], "git", "jq", "jq", "ripgrep")
+	assertYAMLStrings(t, homebrew["taps"], "inherited")
+	assertYAMLStrings(t, got["kit"].(map[string]any)["packages"], "agent")
+}
+
+func TestYAMLAppendArrayWithoutCollisionIsUnchanged(t *testing.T) {
+	response, _, err := renderYAMLIncludeFixture(t, "items: !kalip/append-array [base]\n", "other: true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertYAMLStrings(t, decodeYAMLResponse(t, response)["items"], "base")
+
+	response, _, err = renderYAMLIncludeFixture(t, "items: !kalip/append-array [base]\n", "items: []\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertYAMLStrings(t, decodeYAMLResponse(t, response)["items"], "base")
+}
+
+func TestYAMLAppendArrayAcrossNestedIncludesAndSecretOverlay(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"base.yaml":         "items: !kalip/append-array [base, shared]\n",
+		"mid/mid.yaml":      "<<: !kalip/include ../base.yaml\nitems: [mid, shared]\n",
+		"mid/leaf/app.yaml": "<<: !kalip/include ../mid.yaml\nitems: [leaf]\n",
+	}
+	for name, body := range files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var overlay yaml.Node
+	if err := yaml.Unmarshal([]byte(`{"items":["secret"]}`), &overlay); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name    string
+		overlay *yaml.Node
+		want    []string
+	}{
+		{name: "public", want: []string{"base", "shared", "mid", "shared", "leaf"}},
+		{name: "overlay", overlay: &overlay, want: []string{"base", "shared", "mid", "shared", "leaf", "secret"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := NewYAMLRenderer().Render(context.Background(), Request{
+				RepoRoot:       root,
+				RelPath:        "mid/leaf/app.yaml",
+				AbsPath:        filepath.Join(root, "mid", "leaf", "app.yaml"),
+				SecretOverlays: &staticSecretOverlayLoader{node: test.overlay},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertYAMLStrings(t, decodeYAMLResponse(t, response)["items"], test.want...)
+		})
+	}
+}
+
+func TestYAMLAppendArrayWithSecretOverlay(t *testing.T) {
+	response, _, err := renderYAMLFixture(t, `
+accounts: !kalip/append-array
+  - name: public
+`, `{"accounts":[{"name":"first","token":"one"},{"name":"second","token":"two"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := decodeYAMLResponse(t, response)["accounts"].([]any)
+	if len(accounts) != 3 {
+		t.Fatalf("accounts = %#v", accounts)
+	}
+	for index, want := range []string{"public", "first", "second"} {
+		if accounts[index].(map[string]any)["name"] != want {
+			t.Fatalf("accounts = %#v", accounts)
+		}
+	}
+	if accounts[2].(map[string]any)["token"] != "two" {
+		t.Fatalf("accounts = %#v", accounts)
+	}
+}
+
+func TestYAMLAppendArrayPolicyBelongsToInheritedArray(t *testing.T) {
+	_, _, err := renderYAMLIncludeFixture(t, "items: [base]\n", "items: !kalip/append-array [agent]\n")
+	assertYAMLErrorContains(t, err, "array collision requires !kalip/append-array")
+
+	_, _, err = renderYAMLFixture(t, "items: [public]\n", `{"items":["secret"]}`)
+	assertYAMLErrorContains(t, err, "array collision requires !kalip/append-array")
+}
+
+func TestYAMLAppendArrayRejectsAliasedArray(t *testing.T) {
+	_, _, err := renderYAMLFixture(t, `
+shared: &shared !kalip/append-array [public]
+copy: *shared
+`, `{"shared":["secret"]}`)
+	assertYAMLErrorContains(t, err, "aliased node")
 }

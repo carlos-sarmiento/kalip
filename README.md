@@ -657,9 +657,34 @@ Includes are resolved relative to the including file, may be nested, and must
 remain within the repository after symlink resolution. Include cycles fail.
 Local values merge over the included mapping using the same language as secret
 overlays: mappings merge recursively, scalars replace scalars, and colliding
-arrays require `!kalip/merge-positional-array` or `!kalip/overwrite-array` on
-the inherited array. Only the requested file's sibling secret overlay is
-loaded; included files do not load their own overlays.
+arrays require `!kalip/append-array`, `!kalip/merge-positional-array`, or
+`!kalip/overwrite-array` on the inherited array. Only the requested file's
+sibling secret overlay is loaded; included files do not load their own
+overlays.
+
+An inherited array tagged `!kalip/append-array` grows instead of colliding:
+
+```yaml
+# packages.yaml
+formulae: !kalip/append-array
+  - git
+  - jq
+```
+
+```yaml
+# agent/packages.yaml
+<<: !kalip/include ../packages.yaml
+formulae:
+  - ripgrep
+```
+
+renders `formulae` as `git`, `jq`, `ripgrep`. Inherited elements come first, in
+order, followed by the overriding elements, in order. Duplicates are kept, as
+with Jsonnet's `a + b`. The merged array keeps the directive, so each level of
+a nested include chain appends after the levels it includes, and the requested
+file's secret overlay appends last. The overriding array does not need its own
+tag. A tag only on the overriding array does not select a policy; the
+collision still fails.
 
 An overriding public config can replace an inherited mapping instead of
 deep-merging it by tagging the overriding value:
@@ -712,7 +737,8 @@ retaining their overlay type, and overlay-only keys are appended. A new array
 at a previously absent public path is inserted directly and needs no marker.
 
 Array-on-array collisions fail unless the public array selects exactly one
-policy. Use positional merge when array indices are stable:
+policy: `!kalip/merge-positional-array`, `!kalip/overwrite-array`, or
+`!kalip/append-array`. Use positional merge when array indices are stable:
 
 ```yaml
 # service.yaml
@@ -740,8 +766,18 @@ allowedNetworks: !kalip/overwrite-array
   - 10.0.0.0/8
 ```
 
-The overlay array may have a different length in this mode. Kalip strips both
-directive tags from successful output, including output rendered without an
+The overlay array may have a different length in this mode.
+
+Use append when the overlay adds elements after the public ones:
+
+```yaml
+trustedKeys: !kalip/append-array
+  - public-key
+```
+
+The overlay's elements follow the public elements in order, duplicates
+included, and the arrays may have any lengths. Kalip strips every array
+directive tag from successful output, including output rendered without an
 overlay. Structural collisions between a mapping, array, and scalar fail
 closed; scalar-to-scalar replacement is the only cross-tag replacement.
 

@@ -16,6 +16,7 @@ import (
 
 const (
 	includeDirective              = "!kalip/include"
+	appendArrayDirective          = "!kalip/append-array"
 	mergePositionalArrayDirective = "!kalip/merge-positional-array"
 	overwriteArrayDirective       = "!kalip/overwrite-array"
 	overwriteMapDirective         = "!kalip/overwrite-map"
@@ -412,7 +413,7 @@ func validateKalipDirective(node *yaml.Node, path string) error {
 			return fmt.Errorf("yaml directive at %s: %s is valid only on a mapping", displayYAMLPath(path), node.Tag)
 		}
 		return nil
-	case mergePositionalArrayDirective, overwriteArrayDirective:
+	case appendArrayDirective, mergePositionalArrayDirective, overwriteArrayDirective:
 		if node.Kind != yaml.SequenceNode {
 			return fmt.Errorf("yaml directive at %s: %s is valid only on an array", displayYAMLPath(path), node.Tag)
 		}
@@ -547,6 +548,15 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 		return base, nil
 	case yaml.SequenceNode:
 		switch base.Tag {
+		case appendArrayDirective:
+			// Inherited elements come first, then the overriding elements, in
+			// order and with duplicates kept (Jsonnet `a + b`). The merged array
+			// keeps the directive, so a further include level or the secret
+			// overlay appends again.
+			for _, child := range overlay.Content {
+				base.Content = append(base.Content, deepCopyYAMLNode(child))
+			}
+			return base, nil
 		case mergePositionalArrayDirective:
 			if len(base.Content) != len(overlay.Content) {
 				return nil, fmt.Errorf("yaml merge at %s: positional arrays have different lengths (public %d, overlay %d)", displayYAMLPath(path), len(base.Content), len(overlay.Content))
@@ -567,7 +577,7 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 			preserveYAMLComments(replacement, base)
 			return replacement, nil
 		default:
-			return nil, fmt.Errorf("yaml merge at %s: array collision requires %s or %s", displayYAMLPath(path), mergePositionalArrayDirective, overwriteArrayDirective)
+			return nil, fmt.Errorf("yaml merge at %s: array collision requires %s, %s, or %s", displayYAMLPath(path), appendArrayDirective, mergePositionalArrayDirective, overwriteArrayDirective)
 		}
 	case yaml.ScalarNode:
 		replacement := deepCopyYAMLNode(overlay)
@@ -648,7 +658,7 @@ func stripKalipDirectives(node *yaml.Node, seen map[*yaml.Node]struct{}) {
 		return
 	}
 	seen[node] = struct{}{}
-	if node.Tag == mergePositionalArrayDirective || node.Tag == overwriteArrayDirective {
+	if node.Tag == appendArrayDirective || node.Tag == mergePositionalArrayDirective || node.Tag == overwriteArrayDirective {
 		node.Tag = "!!seq"
 	} else if node.Tag == overwriteMapDirective {
 		node.Tag = "!!map"
