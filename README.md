@@ -237,6 +237,11 @@ read without following symlinks in any path component and are never modified.
 Manifest file paths have the same no-symlink requirement. Both must be regular
 files; FIFOs and devices are rejected without blocking startup.
 
+Hosts that run a service outside Docker, for example a systemd unit with
+`ExecStartPre=/usr/local/bin/kalip-init`, can build the static binary with
+`CGO_ENABLED=0 go build -trimpath -o kalip-init ./cmd/kalip-init`, or copy it
+out of the image with `docker cp`.
+
 The published helper image can be used directly as an init container or as a
 Dockerfile source stage. Copying the binary into the consumer image and invoking
 it unconditionally from the consumer entrypoint keeps startup ordering and

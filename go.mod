@@ -1,6 +1,6 @@
 module github.com/carlos-sarmiento/kalip
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/google/go-jsonnet v0.21.0
