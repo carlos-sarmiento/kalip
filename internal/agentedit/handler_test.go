@@ -143,6 +143,10 @@ func TestMCPDiscoveryNeedsNoGrant(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "kalip.sops_edit") {
 		t.Fatalf("skill read: %d %s", w.Code, w.Body)
 	}
+	w = do(mux, "POST", MCPPath, rpc("resources/list", map[string]any{}))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "\""+skillURI+"\"") {
+		t.Fatalf("resources/list does not list the skill: %d %s", w.Code, w.Body)
+	}
 	if len(auth.requested) != 0 {
 		t.Fatalf("discovery asked for grants: %v", auth.requested)
 	}

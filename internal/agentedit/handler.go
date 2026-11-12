@@ -303,7 +303,7 @@ func (h *Handlers) serveMCP(w http.ResponseWriter, r *http.Request) {
 	case "prompts/list":
 		result = map[string]any{"prompts": []any{}}
 	case "resources/list":
-		result = map[string]any{"resources": []any{}}
+		result = resourcesList()
 	case "resources/templates/list":
 		result = map[string]any{"resourceTemplates": []any{}}
 	case "resources/read":
@@ -415,6 +415,18 @@ func (h *Handlers) initialize(params json.RawMessage) map[string]any {
 		"serverInfo":   map[string]any{"name": "kalip", "version": h.version},
 		"instructions": "Edit existing SOPS files without the age key. Read " + skillURI + " first.",
 	}
+}
+
+// resourcesList advertises the companion skill so clients that discover
+// skills through resources (not skills/list) can find it.
+func resourcesList() map[string]any {
+	return map[string]any{"resources": []map[string]any{{
+		"uri":         skillURI,
+		"name":        "kalip",
+		"description": "Kalip skill: how to edit SOPS files with edit_sops_file.",
+		"mimeType":    "text/markdown",
+		"size":        len(skill),
+	}}}
 }
 
 func skillsList() map[string]any {
