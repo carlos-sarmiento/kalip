@@ -9,25 +9,28 @@ vaultNames:
   - secrets.sops.yml
 # Bearer token values stay in environment variables. Paths ending in "/" are
 # subtree prefixes; other paths are exact matches. If this map is omitted,
-# KALIP_TOKEN is accepted globally for backwards compatibility.
+# KALIP_TOKEN is accepted globally for backwards compatibility. Paths name
+# /<repository>/<file> without the /configs prefix; one path authorizes both
+# /configs/agents/... (canonical) and the legacy /agents/... URL.
 credentials:
   demo-app:
     tokenEnv: KALIP_DEMO_APP_TOKEN
     paths:
-      - /configs/demo-app/
+      - /agents/demo-app/
   example-mcp:
     tokenEnv: KALIP_EXAMPLE_MCP_TOKEN
     paths:
-      - /configs/example-mcp/config.yaml
+      - /agents/example-mcp/config.yaml
 repositories:
   # Repository names are used verbatim as a directory component under
   # <workDir>/repos/<name>, so they must match ^[A-Za-z0-9][A-Za-z0-9._-]*$,
-  # cannot be "." or "..", and are bounded to 255 characters.
-  configs:
+  # cannot be "." or "..", and are bounded to 255 characters. The names
+  # configs, mcp, and api (in any case) are reserved for Kalip's own routes.
+  agents:
     # url must use an allowed transport: ssh://, https://, git://, or the
     # scp-like SSH shorthand user@host:path. Bare local paths, file://, and
     # ext:: transports are rejected at config load.
-    url: ssh://git@example.com/org/configs.git
+    url: ssh://git@example.com/org/service-configs.git
     # ref is an optional branch, tag, or commit-ish. It must be a conservative
     # refname (no leading '-', no whitespace, no ".."). When omitted, Kalip
     # syncs to the remote's default branch.

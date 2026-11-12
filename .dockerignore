@@ -1,5 +1,5 @@
 # Allowlist approach — exclude everything, then un-ignore only what the
-# build stage genuinely needs (go.mod, go.sum, cmd/, internal/).
+# build stage genuinely needs (go.mod, go.sum, cmd/, internal/, skills/).
 # This prevents accidental inclusion of secrets or large non-build files in the
 # Docker build context even if they exist in the working directory.
 *
@@ -11,6 +11,8 @@
 !cmd/**
 !internal/
 !internal/**
+!skills/
+!skills/**
 !docker-entrypoint.sh
 
 # Explicit denies (belt-and-suspenders; the leading * above already blocks these,

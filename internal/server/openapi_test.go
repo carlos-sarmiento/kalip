@@ -74,7 +74,7 @@ func TestOpenAPIDocumentCoversEveryRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes := []string{"/{repository}/{path}"}
+	routes := []string{"/{repository}/{path}", "/configs/{repository}/{path}"}
 	for _, m := range regexp.MustCompile(`r\.URL\.Path == "([^"]+)"`).FindAllSubmatch(source, -1) {
 		routes = append(routes, string(m[1]))
 	}

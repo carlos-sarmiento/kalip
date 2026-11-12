@@ -45,11 +45,139 @@
         }
       }
     },
+    "/configs/{repository}/{path}": {
+      "get": {
+        "operationId": "renderConfig",
+        "summary": "Render one file of a configured repository",
+        "description": "Canonical form of renderFile, with identical behavior and authorization. Credential paths omit the /configs prefix, so one credential covers both forms.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Configured repository key"
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "File path inside the repository; may contain slashes"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rendered file",
+            "headers": {
+              "X-Kalip-Repo": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Kalip-Renderer": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Kalip-Stale": {
+                "description": "true when served from the last synced checkout",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "application/yaml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "No renderer for this file type",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Plain-text error",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Repository sync failed",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/{repository}/{path}": {
       "get": {
         "operationId": "renderFile",
         "summary": "Render one file of a configured repository",
-        "description": "The renderer is chosen by the file extension. YAML files have their encrypted SOPS overlay merged; Jsonnet files are evaluated. Scoped credentials authorize exact paths or path prefixes.",
+        "description": "The renderer is chosen by the file extension. YAML files have their encrypted SOPS overlay merged; Jsonnet files are evaluated. Scoped credentials authorize exact paths or path prefixes. Legacy form kept while consumers migrate; prefer /configs/{repository}/{path}.",
         "security": [
           {
             "bearer": []

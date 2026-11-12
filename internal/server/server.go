@@ -317,6 +317,9 @@ func credentialAuthorizesPath(scopes []string, requestPath string) bool {
 	return false
 }
 
+// ConfigsPrefix is the canonical root for rendered files.
+const ConfigsPrefix = "/configs/"
+
 func cleanRequestPath(u *url.URL) (string, string, error) {
 	decoded, err := url.PathUnescape(u.EscapedPath())
 	if err != nil {
@@ -328,6 +331,16 @@ func cleanRequestPath(u *url.URL) (string, string, error) {
 	cleaned := path.Clean("/" + decoded)
 	if cleaned == "/" || strings.Contains(cleaned, "\x00") {
 		return "", "", fmt.Errorf("invalid path")
+	}
+
+	// /configs/<repo>/<path> is the canonical form; /<repo>/<path> stays
+	// supported while consumers migrate. "configs" is a reserved repository
+	// name, so the prefix is never ambiguous, and both forms resolve (and are
+	// authorized) as the same /<repo>/<path>.
+	if rest, ok := strings.CutPrefix(cleaned, ConfigsPrefix); ok {
+		cleaned = "/" + rest
+	} else if cleaned == strings.TrimSuffix(ConfigsPrefix, "/") {
+		return "", "", fmt.Errorf("repository and file path are required")
 	}
 
 	parts := strings.SplitN(strings.TrimPrefix(cleaned, "/"), "/", 2)

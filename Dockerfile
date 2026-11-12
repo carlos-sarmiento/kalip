@@ -9,9 +9,12 @@ FROM golang:alpine AS build
 WORKDIR /src
 # Copy go.sum explicitly (no glob) so a missing checksum file fails the build.
 COPY go.mod go.sum ./
-RUN go mod download && go mod verify
+# Every dependency is a public module, fetched through the Go module proxy and
+# checked against go.sum and the public checksum database.
+RUN GOFLAGS=-mod=readonly go mod download && go mod verify
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
+COPY skills/ ./skills/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /out/kalip ./cmd/kalip
 
 FROM alpine:latest

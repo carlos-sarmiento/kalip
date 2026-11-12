@@ -59,7 +59,7 @@ func TestServeHTTPRequiresBearerToken(t *testing.T) {
 	writeTestFile(t, root, "config.json", `{"ok": true}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/config.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/config.json", nil)
 	res := httptest.NewRecorder()
 
 	srv.ServeHTTP(res, req)
@@ -74,7 +74,7 @@ func TestServeHTTPReturnsJSONFile(t *testing.T) {
 	writeTestFile(t, root, "config.json", `{"ok": true}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/config.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/config.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 
@@ -83,8 +83,8 @@ func TestServeHTTPReturnsJSONFile(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body=%s", res.Code, http.StatusOK, res.Body.String())
 	}
-	if got := res.Header().Get("X-Kalip-Repo"); got != "configs" {
-		t.Fatalf("repo = %q, want configs", got)
+	if got := res.Header().Get("X-Kalip-Repo"); got != "app" {
+		t.Fatalf("repo = %q, want app", got)
 	}
 	if got := res.Header().Get("X-Kalip-Renderer"); got != "json" {
 		t.Fatalf("renderer = %q, want json", got)
@@ -106,7 +106,7 @@ func TestServeHTTPRejectsSymlinkEscape(t *testing.T) {
 	}
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/leak.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/leak.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 
@@ -141,9 +141,9 @@ func TestCleanRequestPath(t *testing.T) {
 		repo string
 		path string
 	}{
-		"/configs/env/prod/app.jsonnet": {repo: "configs", path: "env/prod/app.jsonnet"},
-		"/configs/env%20one/app.json":   {repo: "configs", path: "env one/app.json"},
-		"/configs/a/../b.json":          {repo: "configs", path: "b.json"},
+		"/app/env/prod/app.jsonnet": {repo: "app", path: "env/prod/app.jsonnet"},
+		"/app/env%20one/app.json":   {repo: "app", path: "env one/app.json"},
+		"/app/a/../b.json":          {repo: "app", path: "b.json"},
 	}
 
 	for rawURL, want := range tests {
@@ -159,7 +159,7 @@ func TestCleanRequestPath(t *testing.T) {
 }
 
 func TestCleanRequestPathRequiresRepoAndPath(t *testing.T) {
-	for _, rawURL := range []string{"/", "/configs"} {
+	for _, rawURL := range []string{"/", "/app"} {
 		req := httptest.NewRequest(http.MethodGet, rawURL, nil)
 		if _, _, err := cleanRequestPath(req.URL); err == nil {
 			t.Fatalf("cleanRequestPath(%q) expected error", rawURL)
@@ -209,7 +209,7 @@ func TestMethodNotAllowedForFilePath(t *testing.T) {
 	writeTestFile(t, root, "config.json", `{"ok":true}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodPost, "/configs/config.json", nil)
+	req := httptest.NewRequest(http.MethodPost, "/app/config.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -229,7 +229,7 @@ func TestAuthorizedCorrectToken(t *testing.T) {
 	writeTestFile(t, root, "f.json", `{}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -242,7 +242,7 @@ func TestAuthorizedCorrectToken(t *testing.T) {
 func TestAuthorizedWrongToken(t *testing.T) {
 	root := t.TempDir()
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer wrong-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -255,7 +255,7 @@ func TestAuthorizedWrongToken(t *testing.T) {
 func TestAuthorizedEmptyBearer(t *testing.T) {
 	root := t.TempDir()
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer ")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -268,7 +268,7 @@ func TestAuthorizedEmptyBearer(t *testing.T) {
 func TestAuthorizedWrongScheme(t *testing.T) {
 	root := t.TempDir()
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Basic dGVzdC10b2tlbg==")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -281,7 +281,7 @@ func TestAuthorizedWrongScheme(t *testing.T) {
 func TestAuthorizedNoHeader(t *testing.T) {
 	root := t.TempDir()
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
 	if res.Code != http.StatusUnauthorized {
@@ -295,16 +295,16 @@ func TestScopedCredentialAuthorizesExactPathOnly(t *testing.T) {
 	writeTestFile(t, root, "other.json", `{}`)
 	srv := newScopedTestServer(root, []Credential{{
 		Token: "exact-token",
-		Paths: []string{"/configs/config.json"},
+		Paths: []string{"/app/config.json"},
 	}})
 
 	for _, tc := range []struct {
 		path string
 		want int
 	}{
-		{path: "/configs/config.json", want: http.StatusOK},
-		{path: "/configs/other.json", want: http.StatusUnauthorized},
-		{path: "/configs/config.json/child", want: http.StatusUnauthorized},
+		{path: "/app/config.json", want: http.StatusOK},
+		{path: "/app/other.json", want: http.StatusUnauthorized},
+		{path: "/app/config.json/child", want: http.StatusUnauthorized},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer exact-token")
@@ -316,21 +316,67 @@ func TestScopedCredentialAuthorizesExactPathOnly(t *testing.T) {
 	}
 }
 
+// /configs/<repo>/<path> is the canonical form of /<repo>/<path>: same file,
+// same headers, and the same credential scopes (written without /configs).
+func TestConfigsRootServesTheSameFileWithTheSameScopes(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "svc/config.json", `{"a":1}`)
+	writeTestFile(t, root, "other.json", `{}`)
+	srv := newScopedTestServer(root, []Credential{
+		{Token: "exact-token", Paths: []string{"/app/svc/config.json"}},
+		{Token: "prefix-token", Paths: []string{"/app/svc/"}},
+	})
+	for _, tc := range []struct {
+		token, path string
+		want        int
+	}{
+		{"exact-token", "/configs/app/svc/config.json", http.StatusOK},
+		{"exact-token", "/app/svc/config.json", http.StatusOK},
+		{"prefix-token", "/configs/app/svc/config.json", http.StatusOK},
+		{"exact-token", "/configs/app/other.json", http.StatusUnauthorized},
+		{"prefix-token", "/configs/app/other.json", http.StatusUnauthorized},
+		{"exact-token", "/configs/configs/app/svc/config.json", http.StatusUnauthorized},
+		{"exact-token", "/configs/app/../app/svc/config.json", http.StatusOK},
+		{"exact-token", "/configs/../app/svc/config.json", http.StatusOK},
+		{"exact-token", "/configs", http.StatusBadRequest},
+		{"exact-token", "/configs/", http.StatusBadRequest},
+		{"exact-token", "/configs/app", http.StatusBadRequest},
+		{"exact-token", "/configs/nope/svc/config.json", http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		res := httptest.NewRecorder()
+		srv.ServeHTTP(res, req)
+		if res.Code != tc.want {
+			t.Errorf("%s %q status = %d, want %d (%s)", tc.token, tc.path, res.Code, tc.want, res.Body)
+			continue
+		}
+		if res.Code == http.StatusOK {
+			if got := res.Header().Get("X-Kalip-Repo"); got != "app" {
+				t.Errorf("%q X-Kalip-Repo = %q", tc.path, got)
+			}
+			if !strings.Contains(res.Body.String(), "\"a\"") {
+				t.Errorf("%q body = %s", tc.path, res.Body)
+			}
+		}
+	}
+}
+
 func TestScopedCredentialAuthorizesPrefixWithoutSiblingPrefixCollision(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "demo-app/service/config.json", `{}`)
 	writeTestFile(t, root, "demo-app-private/config.json", `{}`)
 	srv := newScopedTestServer(root, []Credential{{
 		Token: "prefix-token",
-		Paths: []string{"/configs/demo-app/"},
+		Paths: []string{"/app/demo-app/"},
 	}})
 
 	for _, tc := range []struct {
 		path string
 		want int
 	}{
-		{path: "/configs/demo-app/service/config.json", want: http.StatusOK},
-		{path: "/configs/demo-app-private/config.json", want: http.StatusUnauthorized},
+		{path: "/app/demo-app/service/config.json", want: http.StatusOK},
+		{path: "/app/demo-app-private/config.json", want: http.StatusUnauthorized},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer prefix-token")
@@ -347,10 +393,10 @@ func TestScopedCredentialRejectsTokenAssignedToDifferentPath(t *testing.T) {
 	writeTestFile(t, root, "service-a.json", `{}`)
 	writeTestFile(t, root, "service-b.json", `{}`)
 	srv := newScopedTestServer(root, []Credential{
-		{Token: "token-a", Paths: []string{"/configs/service-a.json"}},
-		{Token: "token-b", Paths: []string{"/configs/service-b.json"}},
+		{Token: "token-a", Paths: []string{"/app/service-a.json"}},
+		{Token: "token-b", Paths: []string{"/app/service-b.json"}},
 	})
-	req := httptest.NewRequest(http.MethodGet, "/configs/service-b.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/service-b.json", nil)
 	req.Header.Set("Authorization", "Bearer token-a")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -374,13 +420,13 @@ func TestAuthFailureWarnLog(t *testing.T) {
 	registry.Register(render.NewJSONRenderer())
 	srv := New(
 		Config{Token: "secret-token"},
-		fakeRepo{roots: map[string]string{"configs": root}},
+		fakeRepo{roots: map[string]string{"app": root}},
 		fakeVault{value: map[string]any{}},
 		registry,
 		logger,
 	)
 
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer wrong")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -430,7 +476,7 @@ func TestPathEscapeNormalizedTo404(t *testing.T) {
 
 	// This request is to a non-existent path; even if it tried to escape the
 	// root, resolveRepoPath returns an error that must become a 404.
-	req := httptest.NewRequest(http.MethodGet, "/configs/missing.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/missing.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -453,7 +499,7 @@ func TestXKalipRepoHeaderMatchesConfigKey(t *testing.T) {
 	writeTestFile(t, root, "f.json", `{}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -461,8 +507,8 @@ func TestXKalipRepoHeaderMatchesConfigKey(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("status = %d; body = %s", res.Code, res.Body.String())
 	}
-	if got := res.Header().Get("X-Kalip-Repo"); got != "configs" {
-		t.Fatalf("X-Kalip-Repo = %q, want %q", got, "configs")
+	if got := res.Header().Get("X-Kalip-Repo"); got != "app" {
+		t.Fatalf("X-Kalip-Repo = %q, want %q", got, "app")
 	}
 }
 
@@ -477,7 +523,7 @@ func TestNosniffHeaderPresent(t *testing.T) {
 	writeTestFile(t, root, "f.json", `{"a":1}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodGet, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -497,7 +543,7 @@ func TestNosniffHeaderPresentOnHEAD(t *testing.T) {
 	writeTestFile(t, root, "f.json", `{"a":1}`)
 
 	srv := newTestServer(root)
-	req := httptest.NewRequest(http.MethodHead, "/configs/f.json", nil)
+	req := httptest.NewRequest(http.MethodHead, "/app/f.json", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -520,7 +566,7 @@ func TestServeHTTPReturnsYAMLForGETAndHEAD(t *testing.T) {
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		t.Run(method, func(t *testing.T) {
-			req := httptest.NewRequest(method, "/configs/service.yaml", nil)
+			req := httptest.NewRequest(method, "/app/service.yaml", nil)
 			req.Header.Set("Authorization", "Bearer test-token")
 			res := httptest.NewRecorder()
 			srv.ServeHTTP(res, req)
@@ -534,7 +580,7 @@ func TestServeHTTPReturnsYAMLForGETAndHEAD(t *testing.T) {
 			if got := res.Header().Get("X-Kalip-Renderer"); got != "yaml" {
 				t.Fatalf("X-Kalip-Renderer = %q", got)
 			}
-			if got := res.Header().Get("X-Kalip-Repo"); got != "configs" {
+			if got := res.Header().Get("X-Kalip-Repo"); got != "app" {
 				t.Fatalf("X-Kalip-Repo = %q", got)
 			}
 			if got := res.Header().Get("X-Content-Type-Options"); got != "nosniff" {
@@ -555,7 +601,7 @@ func TestServeHTTPYAMLOverlayMerge(t *testing.T) {
 	writeTestFile(t, root, "service.yml", "database:\n  host: public.example\n")
 	overlay := parseYAMLTestNode(t, `{"database":{"credential":"injected-placeholder"}}`)
 	srv := newYAMLTestServer(root, overlay, discardLogger())
-	req := httptest.NewRequest(http.MethodGet, "/configs/service.yml", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/service.yml", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -575,7 +621,7 @@ func TestServeHTTPYAMLFailuresAreGenericAndRedacted(t *testing.T) {
 
 	t.Run("malformed", func(t *testing.T) {
 		srv := newYAMLTestServer(root, nil, discardLogger())
-		req := httptest.NewRequest(http.MethodGet, "/configs/malformed.yaml", nil)
+		req := httptest.NewRequest(http.MethodGet, "/app/malformed.yaml", nil)
 		req.Header.Set("Authorization", "Bearer test-token")
 		res := httptest.NewRecorder()
 		srv.ServeHTTP(res, req)
@@ -589,7 +635,7 @@ func TestServeHTTPYAMLFailuresAreGenericAndRedacted(t *testing.T) {
 		logger, handler := capturingLogger()
 		overlay := parseYAMLTestNode(t, `{"database":"`+marker+`"}`)
 		srv := newYAMLTestServer(root, overlay, logger)
-		req := httptest.NewRequest(http.MethodGet, "/configs/collision.yaml", nil)
+		req := httptest.NewRequest(http.MethodGet, "/app/collision.yaml", nil)
 		req.Header.Set("Authorization", "Bearer test-token")
 		res := httptest.NewRecorder()
 		srv.ServeHTTP(res, req)
@@ -613,7 +659,7 @@ func TestServeHTTPYAMLFailuresAreGenericAndRedacted(t *testing.T) {
 func TestServeHTTPMissingYAMLFileReturnsNotFound(t *testing.T) {
 	root := t.TempDir()
 	srv := newYAMLTestServer(root, nil, discardLogger())
-	req := httptest.NewRequest(http.MethodGet, "/configs/missing.yaml", nil)
+	req := httptest.NewRequest(http.MethodGet, "/app/missing.yaml", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
 	res := httptest.NewRecorder()
 	srv.ServeHTTP(res, req)
@@ -629,7 +675,7 @@ func TestServeHTTPMissingYAMLFileReturnsNotFound(t *testing.T) {
 func newTestServer(root string) *Server {
 	registry := render.NewRegistry()
 	registry.Register(render.NewJSONRenderer())
-	return New(Config{Token: "test-token"}, fakeRepo{roots: map[string]string{"configs": root}}, fakeVault{value: map[string]any{}}, registry, discardLogger())
+	return New(Config{Token: "test-token"}, fakeRepo{roots: map[string]string{"app": root}}, fakeVault{value: map[string]any{}}, registry, discardLogger())
 }
 
 func newScopedTestServer(root string, credentials []Credential) *Server {
@@ -637,7 +683,7 @@ func newScopedTestServer(root string, credentials []Credential) *Server {
 	registry.Register(render.NewJSONRenderer())
 	return New(
 		Config{Credentials: credentials},
-		fakeRepo{roots: map[string]string{"configs": root}},
+		fakeRepo{roots: map[string]string{"app": root}},
 		fakeVault{value: map[string]any{}},
 		registry,
 		discardLogger(),
@@ -649,7 +695,7 @@ func newYAMLTestServer(root string, overlay *yaml.Node, logger *slog.Logger) *Se
 	registry.Register(render.NewYAMLRenderer())
 	return New(
 		Config{Token: "test-token"},
-		fakeRepo{roots: map[string]string{"configs": root}},
+		fakeRepo{roots: map[string]string{"app": root}},
 		fakeOverlayVault{node: overlay},
 		registry,
 		logger,
@@ -691,8 +737,8 @@ func TestServeHTTPMarksStaleResponses(t *testing.T) {
 	writeTestFile(t, root, "config.json", `{"ok": true}`)
 
 	for _, stale := range []bool{false, true} {
-		srv := newStatusTestServer(fakeRepo{roots: map[string]string{"configs": root}, stale: stale})
-		req := httptest.NewRequest(http.MethodGet, "/configs/config.json", nil)
+		srv := newStatusTestServer(fakeRepo{roots: map[string]string{"app": root}, stale: stale})
+		req := httptest.NewRequest(http.MethodGet, "/app/config.json", nil)
 		req.Header.Set("Authorization", "Bearer test-token")
 		res := httptest.NewRecorder()
 		srv.ServeHTTP(res, req)
@@ -791,10 +837,10 @@ func TestEveryResponseCarriesKalipHeader(t *testing.T) {
 		method, path, token string
 		want                int
 	}{
-		{http.MethodGet, "/configs/config.json", "test-token", http.StatusOK},
-		{http.MethodGet, "/configs/config.json", "", http.StatusUnauthorized},
-		{http.MethodGet, "/configs/missing.json", "test-token", http.StatusNotFound},
-		{http.MethodPost, "/configs/config.json", "test-token", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/app/config.json", "test-token", http.StatusOK},
+		{http.MethodGet, "/app/config.json", "", http.StatusUnauthorized},
+		{http.MethodGet, "/app/missing.json", "test-token", http.StatusNotFound},
+		{http.MethodPost, "/app/config.json", "test-token", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/-/healthz", "", http.StatusNoContent},
 	}
 	for _, tc := range cases {

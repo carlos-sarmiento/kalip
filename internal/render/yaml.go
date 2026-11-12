@@ -20,7 +20,17 @@ const (
 	mergePositionalArrayDirective = "!kalip/merge-positional-array"
 	overwriteArrayDirective       = "!kalip/overwrite-array"
 	overwriteMapDirective         = "!kalip/overwrite-map"
+	deleteDirective               = "!kalip/delete"
 )
+
+// mergeOptions selects the merge mode. The zero value is render mode: public
+// include merging and secret overlays, where an array collision takes its
+// policy from the inherited (base) array. Patch mode merges an agent patch
+// over a decrypted SOPS document; that base is plain JSON data and cannot
+// carry directives, so the patch array selects the policy instead.
+type mergeOptions struct {
+	patch bool
+}
 
 // YAML limits are variables so focused tests can lower them. Production code
 // treats them as constants. Input and output limits align with the existing
@@ -88,7 +98,7 @@ func (YAMLRenderer) Render(ctx context.Context, req Request) (Response, error) {
 		if err != nil {
 			return Response{}, err
 		}
-		merged, err := mergeYAMLNodes(publicRoot, overlayRoot, "", aliasProtected)
+		merged, err := mergeYAMLNodes(publicRoot, overlayRoot, "", aliasProtected, mergeOptions{})
 		if err != nil {
 			return Response{}, err
 		}
@@ -221,7 +231,7 @@ func expandYAMLIncludesInNode(ctx context.Context, node *yaml.Node, sourcePath, 
 			if err != nil {
 				return fmt.Errorf("yaml include %s: %w", includePath, err)
 			}
-			merged, err := mergeYAMLNodes(includedRoot, node, path, aliasProtected)
+			merged, err := mergeYAMLNodes(includedRoot, node, path, aliasProtected, mergeOptions{})
 			if err != nil {
 				return fmt.Errorf("yaml include %s: %w", includePath, err)
 			}
@@ -418,6 +428,10 @@ func validateKalipDirective(node *yaml.Node, path string) error {
 			return fmt.Errorf("yaml directive at %s: %s is valid only on an array", displayYAMLPath(path), node.Tag)
 		}
 		return nil
+	case deleteDirective:
+		// Merging consumes every delete that matched a key, so one that is
+		// still present had nothing to delete.
+		return fmt.Errorf("yaml directive at %s: %s is valid only as a mapping value merged over an existing key", displayYAMLPath(path), node.Tag)
 	default:
 		return fmt.Errorf("yaml directive at %s: unknown directive %s", displayYAMLPath(path), node.Tag)
 	}
@@ -513,7 +527,10 @@ func aliasProtectedNodes(root *yaml.Node) map[*yaml.Node]bool {
 	return protected
 }
 
-func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*yaml.Node]bool) (*yaml.Node, error) {
+func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*yaml.Node]bool, options mergeOptions) (*yaml.Node, error) {
+	if base.Tag == deleteDirective {
+		return nil, fmt.Errorf("yaml merge at %s: %s found no key to delete", displayYAMLPath(path), deleteDirective)
+	}
 	if base.Kind == yaml.AliasNode || aliasProtected[base] {
 		return nil, fmt.Errorf("yaml merge at %s: cannot merge at or beneath an aliased node", displayYAMLPath(path))
 	}
@@ -523,6 +540,9 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 		return nil, fmt.Errorf("yaml merge at %s: structural type mismatch (public %s, overlay %s)", displayYAMLPath(path), baseKind, overlayKind)
 	}
 	if overlay.Tag == overwriteMapDirective {
+		if containsYAMLTag(overlay, deleteDirective) {
+			return nil, fmt.Errorf("yaml merge at %s: %s is not allowed inside %s", displayYAMLPath(path), deleteDirective, overwriteMapDirective)
+		}
 		replacement := deepCopyYAMLNode(overlay)
 		preserveYAMLComments(replacement, base)
 		return replacement, nil
@@ -535,11 +555,28 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 			overlayValue := overlay.Content[index+1]
 			childPath := appendYAMLPath(path, overlayKey.Value)
 			baseValueIndex := findYAMLMappingValue(base, overlayKey.Value)
+			if overlayValue.Tag == deleteDirective {
+				if overlayValue.Kind != yaml.ScalarNode || overlayValue.Value != "" {
+					return nil, fmt.Errorf("yaml merge at %s: %s takes no value", displayYAMLPath(childPath), deleteDirective)
+				}
+				if baseValueIndex < 0 {
+					return nil, fmt.Errorf("yaml merge at %s: %s found no key to delete", displayYAMLPath(childPath), deleteDirective)
+				}
+				baseValue := base.Content[baseValueIndex]
+				if baseValue.Kind == yaml.AliasNode || aliasProtected[baseValue] || yamlSubtreeHasAnchor(baseValue) {
+					return nil, fmt.Errorf("yaml merge at %s: cannot delete an aliased or anchored node", displayYAMLPath(childPath))
+				}
+				base.Content = append(base.Content[:baseValueIndex-1], base.Content[baseValueIndex+1:]...)
+				continue
+			}
 			if baseValueIndex < 0 {
+				if containsYAMLTag(overlayValue, deleteDirective) {
+					return nil, fmt.Errorf("yaml merge at %s: %s found no key to delete", displayYAMLPath(childPath), deleteDirective)
+				}
 				base.Content = append(base.Content, deepCopyYAMLNode(overlayKey), deepCopyYAMLNode(overlayValue))
 				continue
 			}
-			merged, err := mergeYAMLNodes(base.Content[baseValueIndex], overlayValue, childPath, aliasProtected)
+			merged, err := mergeYAMLNodes(base.Content[baseValueIndex], overlayValue, childPath, aliasProtected, options)
 			if err != nil {
 				return nil, err
 			}
@@ -547,7 +584,15 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 		}
 		return base, nil
 	case yaml.SequenceNode:
-		switch base.Tag {
+		policy := base.Tag
+		if options.patch {
+			// A decrypted SOPS base is plain data; only the patch can choose.
+			policy = overlay.Tag
+		}
+		if containsYAMLTag(overlay, deleteDirective) {
+			return nil, fmt.Errorf("yaml merge at %s: %s is valid only as a mapping value", displayYAMLPath(path), deleteDirective)
+		}
+		switch policy {
 		case appendArrayDirective:
 			// Inherited elements come first, then the overriding elements, in
 			// order and with duplicates kept (Jsonnet `a + b`). The merged array
@@ -562,7 +607,7 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 				return nil, fmt.Errorf("yaml merge at %s: positional arrays have different lengths (public %d, overlay %d)", displayYAMLPath(path), len(base.Content), len(overlay.Content))
 			}
 			for index := range base.Content {
-				merged, err := mergeYAMLNodes(base.Content[index], overlay.Content[index], appendYAMLPath(path, fmt.Sprintf("%d", index)), aliasProtected)
+				merged, err := mergeYAMLNodes(base.Content[index], overlay.Content[index], appendYAMLPath(path, fmt.Sprintf("%d", index)), aliasProtected, options)
 				if err != nil {
 					return nil, err
 				}
@@ -577,7 +622,11 @@ func mergeYAMLNodes(base, overlay *yaml.Node, path string, aliasProtected map[*y
 			preserveYAMLComments(replacement, base)
 			return replacement, nil
 		default:
-			return nil, fmt.Errorf("yaml merge at %s: array collision requires %s, %s, or %s", displayYAMLPath(path), appendArrayDirective, mergePositionalArrayDirective, overwriteArrayDirective)
+			side := "inherited"
+			if options.patch {
+				side = "patch"
+			}
+			return nil, fmt.Errorf("yaml merge at %s: array collision requires %s, %s, or %s on the %s array", displayYAMLPath(path), appendArrayDirective, mergePositionalArrayDirective, overwriteArrayDirective, side)
 		}
 	case yaml.ScalarNode:
 		replacement := deepCopyYAMLNode(overlay)
@@ -644,6 +693,40 @@ func yamlSubtreeContainsAlias(node *yaml.Node, seen map[*yaml.Node]bool) bool {
 	}
 	for _, child := range node.Content {
 		if yamlSubtreeContainsAlias(child, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// yamlSubtreeHasAnchor reports whether node or a descendant defines an
+// anchor that an alias elsewhere could still reference.
+func yamlSubtreeHasAnchor(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.Anchor != "" {
+		return true
+	}
+	for _, child := range node.Content {
+		if yamlSubtreeHasAnchor(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsYAMLTag reports whether node or a descendant carries tag. Aliases
+// are not followed: delete markers are never valid behind an alias.
+func containsYAMLTag(node *yaml.Node, tag string) bool {
+	if node == nil {
+		return false
+	}
+	if node.Tag == tag {
+		return true
+	}
+	for _, child := range node.Content {
+		if containsYAMLTag(child, tag) {
 			return true
 		}
 	}

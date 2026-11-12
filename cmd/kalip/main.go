@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlos-sarmiento/kalip/internal/agentedit"
 	"github.com/carlos-sarmiento/kalip/internal/config"
 	"github.com/carlos-sarmiento/kalip/internal/render"
 	"github.com/carlos-sarmiento/kalip/internal/repo"
@@ -92,7 +93,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 // It returns a non-nil error when the server fails to start (e.g. address
 // already in use) so callers can exit non-zero. runWithContext is
 // intentionally free of os.Exit calls so it can be exercised by tests.
-func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger) (err error) {
 	stores := make(map[string]*repo.GitStore, len(cfg.Repositories))
 	for name, repoCfg := range cfg.Repositories {
 		stores[name] = repo.NewGitStore(repo.Config{
@@ -127,10 +128,16 @@ func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger)
 		})
 	}
 
-	handler := server.New(server.Config{
+	var handler http.Handler = server.New(server.Config{
 		Token:       cfg.Token,
 		Credentials: credentials,
 	}, repoStore, vault.NewSOPSLoader(cfg.VaultNames), registry, logger)
+	if cfg.SOPSEdit != nil {
+		handler, err = withSOPSEdit(handler, cfg, repoStore, logger)
+		if err != nil {
+			return err
+		}
+	}
 
 	// WriteTimeout is set to the 30 s render budget plus a generous 60 s
 	// transfer allowance; IdleTimeout reclaims keep-alive connections held by
@@ -189,6 +196,26 @@ func runWithContext(ctx context.Context, cfg config.Config, logger *slog.Logger)
 	<-serveErr
 
 	return nil
+}
+
+// withSOPSEdit serves the Nebartva-authorized agent SOPS editing routes
+// (/mcp, /api/sops-edit/, and the Nebartva callbacks under
+// /.well-known/nebartva/) in front of the bearer-token renderer. Config
+// reserves the repository names "mcp" and "api", and no repository name can
+// start with a dot, so no route shadows a file.
+func withSOPSEdit(renderer http.Handler, cfg config.Config, repos *repo.Manager, logger *slog.Logger) (http.Handler, error) {
+	names := make([]string, 0, len(cfg.Repositories))
+	for name := range cfg.Repositories {
+		names = append(names, name)
+	}
+	service := agentedit.NewService(repos, names, vault.NewEditor(vault.NewSOPSLoader(nil)), logger)
+	mux := http.NewServeMux()
+	if err := agentedit.NewHandlers(service, cfg.SOPSEdit.Nebartva.Resolved, "kalip").Register(mux); err != nil {
+		return nil, fmt.Errorf("sopsEdit: %w", err)
+	}
+	mux.Handle("/", renderer)
+	logger.Info("agent SOPS editing enabled", "mcp", agentedit.MCPPath, "http", agentedit.EditPrefix, "service_id", cfg.SOPSEdit.Nebartva.Resolved.ServiceID)
+	return mux, nil
 }
 
 // concurrencyLimitMiddleware wraps h with a semaphore that allows at most n

@@ -8,6 +8,19 @@ import (
 	"testing"
 )
 
+// The shipped example must stay loadable.
+func TestExampleConfigLoads(t *testing.T) {
+	t.Setenv("KALIP_DEMO_APP_TOKEN", "demo-app-token")
+	t.Setenv("KALIP_EXAMPLE_MCP_TOKEN", "example-token")
+	cfg, err := Load(filepath.Join("..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Repositories["agents"]; !ok {
+		t.Fatalf("repositories = %v", cfg.Repositories)
+	}
+}
+
 func TestLoadReadsYAMLAndTokenFromEnv(t *testing.T) {
 	t.Setenv("KALIP_TOKEN", "secret-token")
 	path := filepath.Join(t.TempDir(), "config.yaml")
@@ -16,7 +29,7 @@ workDir: /var/lib/kalip
 vaultNames:
   - vault.sops.yaml
 repositories:
-  configs:
+  agents:
     url: ssh://git@example.com/org/configs.git
     ref: main
 `)
@@ -34,8 +47,8 @@ repositories:
 	if cfg.Addr != ":9090" {
 		t.Fatalf("addr = %q", cfg.Addr)
 	}
-	if cfg.Repositories["configs"].URL != "ssh://git@example.com/org/configs.git" {
-		t.Fatalf("repo url = %q", cfg.Repositories["configs"].URL)
+	if cfg.Repositories["agents"].URL != "ssh://git@example.com/org/configs.git" {
+		t.Fatalf("repo url = %q", cfg.Repositories["agents"].URL)
 	}
 }
 
@@ -43,7 +56,7 @@ func TestLoadRequiresToken(t *testing.T) {
 	t.Setenv("KALIP_TOKEN", "")
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	body := []byte(`repositories:
-  configs:
+  agents:
     url: ssh://git@example.com/org/configs.git
 `)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
@@ -110,7 +123,7 @@ repositories:
 
 func TestValidateRejectsUnsafeCredentialPaths(t *testing.T) {
 	for _, scope := range []string{"", "agents/config.yaml", "/", "/agents/../private", "/agents//config.yaml"} {
-		cfg := baseConfig("configs", RepositoryConfig{URL: "ssh://git@example.com/org/repo.git"})
+		cfg := baseConfig("agents", RepositoryConfig{URL: "ssh://git@example.com/org/repo.git"})
 		cfg.Token = ""
 		cfg.Credentials = map[string]CredentialConfig{
 			"client": {TokenEnv: "KALIP_CLIENT_TOKEN", Token: "secret", Paths: []string{scope}},
@@ -122,7 +135,7 @@ func TestValidateRejectsUnsafeCredentialPaths(t *testing.T) {
 }
 
 func TestValidateAcceptsExactAndPrefixCredentialPaths(t *testing.T) {
-	cfg := baseConfig("configs", RepositoryConfig{URL: "ssh://git@example.com/org/repo.git"})
+	cfg := baseConfig("agents", RepositoryConfig{URL: "ssh://git@example.com/org/repo.git"})
 	cfg.Token = ""
 	cfg.Credentials = map[string]CredentialConfig{
 		"client": {
@@ -143,7 +156,7 @@ func TestLoadRejectsUnsafeVaultNames(t *testing.T) {
   - ../vault.sops.yaml
   - /etc/secrets.sops.yaml
 repositories:
-  configs:
+  agents:
     url: ssh://git@example.com/org/configs.git
 `)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
@@ -266,7 +279,7 @@ func TestValidateGitRefRejects(t *testing.T) {
 func TestValidateRejectsLeadingDashRefAndURL(t *testing.T) {
 	// Argument-injection regression: leading-dash ref and URL must be rejected
 	// at config load so they never reach the git argv.
-	cfg := baseConfig("configs", RepositoryConfig{
+	cfg := baseConfig("agents", RepositoryConfig{
 		URL: "-oProxyCommand=evil",
 		Ref: "--upload-pack=evil",
 	})
@@ -314,7 +327,7 @@ func TestValidateAcceptsMaxLengthRepoName(t *testing.T) {
 }
 
 func TestValidateRequiresRepoURL(t *testing.T) {
-	cfg := baseConfig("configs", RepositoryConfig{URL: ""})
+	cfg := baseConfig("agents", RepositoryConfig{URL: ""})
 	err := cfg.Validate()
 	if err == nil {
 		t.Fatal("expected error for missing url")
@@ -340,7 +353,7 @@ func TestLoadRejectsExtTransportURL(t *testing.T) {
 	t.Setenv("KALIP_TOKEN", "secret-token")
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	body := []byte(`repositories:
-  configs:
+  agents:
     url: "ext::sh -c 'touch /tmp/pwned'"
 `)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
@@ -360,7 +373,7 @@ func TestApplyDefaults(t *testing.T) {
 		Addr:    "  ",
 		WorkDir: "",
 		Repositories: map[string]RepositoryConfig{
-			"  configs  ": {URL: "  ssh://git@example.com/org/repo.git  ", Ref: "  main  "},
+			"  agents  ": {URL: "  ssh://git@example.com/org/repo.git  ", Ref: "  main  "},
 		},
 	}
 	cfg.applyDefaults()
@@ -374,7 +387,7 @@ func TestApplyDefaults(t *testing.T) {
 	if len(cfg.VaultNames) != len(defaultVaultNames) {
 		t.Errorf("VaultNames = %v, want defaults", cfg.VaultNames)
 	}
-	repo, ok := cfg.Repositories["configs"]
+	repo, ok := cfg.Repositories["agents"]
 	if !ok {
 		t.Fatalf("repository name not trimmed: %v", cfg.Repositories)
 	}

@@ -47,14 +47,14 @@ credentials:
   demo-app:
     tokenEnv: KALIP_DEMO_APP_TOKEN
     paths:
-      - /configs/demo-app/
+      - /agents/demo-app/
   example-mcp:
     tokenEnv: KALIP_EXAMPLE_MCP_TOKEN
     paths:
-      - /configs/example-mcp/config.yaml
+      - /agents/example-mcp/config.yaml
 repositories:
-  configs:
-    url: ssh://git@example.com/org/configs.git
+  agents:
+    url: ssh://git@example.com/org/service-configs.git
     ref: main
   apps:
     url: ssh://git@example.com/org/apps.git
@@ -165,7 +165,7 @@ The common single-file case uses exactly three environment variables:
 All three variables are required in simple mode. For example:
 
 ```sh
-export KALIP_INIT_URL=https://kalip.example.test/configs/service/config.yaml
+export KALIP_INIT_URL=https://kalip.example.test/configs/agents/service/config.yaml
 export KALIP_INIT_DESTINATION=/run/service/config.yaml
 export KALIP_INIT_TOKEN_FILE=/run/secrets/kalip-config-token
 kalip-init
@@ -215,10 +215,10 @@ credentials:
   policy:
     tokenFile: /run/secrets/kalip-policy-token
 files:
-  - path: /configs/service/config.yaml
+  - path: /configs/agents/service/config.yaml
     destination: config.yaml
     credential: default
-  - path: /configs/service/policy.json
+  - path: /configs/agents/service/policy.json
     destination: policy.json
     credential: policy
 ```
@@ -295,7 +295,7 @@ newline:
 
 ```yaml
 environment:
-  KALIP_INIT_URL: https://kalip.example.test/configs/service/config.yaml
+  KALIP_INIT_URL: https://kalip.example.test/configs/agents/service/config.yaml
   KALIP_INIT_DESTINATION: /run/service/config.yaml
   KALIP_INIT_TOKEN_FILE: /run/secrets/kalip-config-token
 volumes:
@@ -470,12 +470,28 @@ Given this configuration:
 
 ```yaml
 repositories:
-  configs:
-    url: ssh://git@example.com/org/configs.git
+  agents:
+    url: ssh://git@example.com/org/service-configs.git
 ```
 
-A request to `/configs/env/prod/app.jsonnet` renders
-`env/prod/app.jsonnet` from the `configs` repository.
+A request to `/configs/agents/env/prod/app.jsonnet` renders
+`env/prod/app.jsonnet` from the `agents` repository. This
+`/configs/<repository>/<path>` form is canonical; new consumers should use
+it. The original `/<repository>/<path>` form
+(`/agents/env/prod/app.jsonnet`) is still served while existing consumers
+migrate. Both forms name the same file. Credential `paths` are always written
+without the `/configs` prefix (`/agents/env/prod/app.jsonnet`), so one
+credential covers both. A credential path starting with `/configs/` would never
+match, so Kalip rejects it at startup and names the correct path.
+
+The repository names `configs`, `mcp`, and `api` (in any case) are reserved
+for Kalip's own routes, and configuration naming them fails at startup.
+
+Upgrading a deployment that already uses one of those names: rename the
+repository key (for example `configs` to `agents`), change every credential
+`paths` entry under it to the new name, and point consumers at
+`/configs/<new-name>/...` in the same rollout. Kalip refuses to start until the
+rename is done, so an old name can never silently shadow a route.
 
 ## Vault lookup
 
@@ -483,8 +499,8 @@ Vaults and module secrets are optional. Missing files are not an error; missing
 vaults are passed to Jsonnet as empty objects, and modules without sibling
 secrets are loaded unchanged.
 
-For a request to `/configs/env/prod/app.jsonnet`, Kalip checks `env/prod` in the
-`configs` repository in this order:
+For a request to `/configs/agents/env/prod/app.jsonnet`, Kalip checks
+`env/prod` in the `agents` repository in this order:
 
 1. file-specific vaults:
    - `app.sops.json`
@@ -640,7 +656,7 @@ Request:
 ```sh
 curl \
   -H "Authorization: Bearer $KALIP_TOKEN" \
-  http://localhost:8080/configs/env/prod/app.jsonnet
+  http://localhost:8080/configs/agents/env/prod/app.jsonnet
 ```
 
 ## YAML secret overlays
@@ -704,6 +720,25 @@ mcp:
 
 `!kalip/overwrite-map` is valid only on an overriding mapping during public
 include merging. Kalip removes the directive from rendered output.
+
+An overriding mapping can remove an inherited key, with everything under it,
+by giving it the value `!kalip/delete`:
+
+```yaml
+<<: !kalip/include ../common.yaml
+debugListener: !kalip/delete
+mcp:
+  servers:
+    legacy: !kalip/delete
+```
+
+`!kalip/delete` takes no value and is valid only as the value of a key that
+exists in the inherited mapping; deleting a missing key fails, as does a
+delete in an array, inside `!kalip/overwrite-map`, under a key that is new at
+that level, or of an anchored or aliased node. Merging consumes every delete,
+so a delete left in a file with nothing to merge over is an error. The same
+directive deletes keys in [agent SOPS edit patches](#agent-sops-editing). A
+SOPS overlay is plain JSON and cannot carry it.
 
 The root `__substitutions` mapping defines final string substitutions:
 
@@ -795,8 +830,88 @@ Example request:
 ```sh
 curl \
   -H "Authorization: Bearer $KALIP_TOKEN" \
-  http://localhost:8080/configs/env/prod/service.yaml
+  http://localhost:8080/configs/agents/env/prod/service.yaml
 ```
+
+## Agent SOPS editing
+
+Kalip can apply a patch to an existing SOPS file for an agent that does not
+hold the age key, and return the re-encrypted file. Kalip only reads: it
+writes nothing outside a private temporary directory, never commits or
+pushes, and cannot create or delete files. The agent commits the returned file
+through its usual review flow.
+
+An edit:
+
+1. syncs the repository and reads the file **as committed at HEAD** (from the
+   object database, never the work tree). A stale checkout (remote down) is
+   refused, as are missing paths, directories, symlinks, and submodules;
+2. decrypts it with `sops` and merges the patch over the decrypted tree with
+   the YAML merge language above, in patch mode;
+3. turns the difference into a minimal list of `sops set` and `sops unset`
+   operations on a private copy, so every untouched value keeps its exact
+   ciphertext and only changed values, `sops.lastmodified`, and `sops.mac`
+   change in the Git diff;
+4. decrypts the result again and refuses to return it unless it matches the
+   merged tree.
+
+Patch mode differs from include merging in one way: the decrypted base is
+plain data, so an array collision takes its policy from the **patch** array
+(`!kalip/append-array`, `!kalip/overwrite-array`, or
+`!kalip/merge-positional-array`). `!kalip/overwrite-map` and `!kalip/delete`
+work as above. `!kalip/include`, anchors, aliases, merge keys, and non-JSON
+scalars (timestamps, binary, custom tags, NaN) are rejected, as are integers
+beyond +/-2^53 (SOPS stores numbers as float64), empty new arrays (SOPS cannot
+create them), the top-level `sops` key, and changed keys that are empty or
+contain quotes, backslashes, or control characters. A patch may need at most
+128 SOPS operations. Patches are limited to 256 KiB and files to 1 MiB.
+
+Every scalar the patch supplies is re-encrypted and reported as set, even when
+it equals the current value, so neither `changed`, the change list, nor the
+returned bytes reveal whether a guessed secret was right. Only a patch that
+supplies no values (for example `db: {}`) returns the original bytes with
+`changed: false`.
+
+Every edit needs a Nebartva grant for that one file: type `kalip.sops_edit`,
+payload `{"repository": "<name>", "path": "<repo-relative path>"}`. Standing
+grants are allowed. Grant validation accepts only configured repositories and
+canonical relative `.yaml`, `.yml`, or `.json` paths outside `.git`.
+
+Two routes serve edits, both authenticated by the Nebartva request
+attestation (other credentials on the request are refused):
+
+- `POST /mcp`: an MCP endpoint with one tool, `edit_sops_file`
+  (`repository`, `path`, `patch`), plus the companion agent skill
+  ([`skills/kalip/SKILL.md`](skills/kalip/SKILL.md)) served as
+  `skill://kalip/SKILL.md` through `skills/list` and `resources/read`.
+  Discovery calls need no grant.
+- `POST /api/sops-edit/<repository>/<path>`: the patch is the request body and
+  the response body is the encrypted file, with `Kalip-Base-Commit`,
+  `Kalip-Changed`, `Kalip-SHA256`, and `Kalip-Changes` headers. Change lists
+  name paths only, never values.
+
+Enable it with a `sopsEdit` block. It is off when the block is absent, and
+startup fails when the block is incomplete or a token variable is unset:
+
+```yaml
+sopsEdit:
+  nebartva:
+    authorityURL: https://nebartva.example
+    serviceID: kalip
+    serviceTokenEnv: KALIP_NEBARTVA_SERVICE_TOKEN
+    validationTokenEnv: KALIP_NEBARTVA_VALIDATION_TOKEN
+    timeout: 5s # optional
+    caFile: /etc/kalip/nebartva-ca.pem # optional PEM bundle for the authority
+```
+
+Register Kalip with Nebartva with its validation callback at
+`/.well-known/nebartva/validate` and revocations at
+`/.well-known/nebartva/revocations`. The `sops` binary and the age identity
+come from the server environment (`SOPS_AGE_KEY`), as for rendering.
+
+Request attestation and grants come from
+[Nebartva](https://github.com/carlos-sarmiento/nebartva); Kalip uses its public
+`nebartvaresource` Go module.
 
 ## Local rendering
 

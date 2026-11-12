@@ -263,7 +263,11 @@ func (s *GitStore) protocolGuards() []string {
 func (s *GitStore) Sync(ctx context.Context) (Checkout, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.syncLocked(ctx)
+}
 
+// syncLocked is Sync with s.mu already held.
+func (s *GitStore) syncLocked(ctx context.Context) (Checkout, error) {
 	root := filepath.Join(s.cfg.WorkDir, "repos", s.cfg.Name)
 
 	if s.now().Before(s.retryFetchAt) && s.hasSyncedCheckout(ctx, root) {

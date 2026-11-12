@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/carlos-sarmiento/nebartva/go/nebartvaresource"
 	"gopkg.in/yaml.v3"
 )
 
@@ -85,6 +86,27 @@ type Config struct {
 	WorkDir      string                      `yaml:"workDir"`
 	VaultNames   []string                    `yaml:"vaultNames"`
 	Repositories map[string]RepositoryConfig `yaml:"repositories"`
+	// SOPSEdit enables the Nebartva-authorized agent SOPS editing endpoints
+	// (/mcp and /api/sops-edit/). Absent means disabled.
+	SOPSEdit *SOPSEditConfig `yaml:"sopsEdit"`
+}
+
+// SOPSEditConfig configures agent SOPS editing.
+type SOPSEditConfig struct {
+	Nebartva NebartvaConfig `yaml:"nebartva"`
+}
+
+// NebartvaConfig is Kalip's Nebartva resource registration. Tokens come from
+// the named environment variables, never from the config file.
+type NebartvaConfig struct {
+	AuthorityURL       string `yaml:"authorityURL"`
+	ServiceID          string `yaml:"serviceID"`
+	ServiceTokenEnv    string `yaml:"serviceTokenEnv"`
+	ValidationTokenEnv string `yaml:"validationTokenEnv"`
+	Timeout            string `yaml:"timeout"`
+	CAFile             string `yaml:"caFile"`
+	// Resolved is the loaded resource configuration.
+	Resolved *nebartvaresource.Config `yaml:"-"`
 }
 
 // CredentialConfig binds one bearer token, loaded from the named environment
@@ -128,6 +150,13 @@ func Load(path string) (Config, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("configuration errors: %w", err)
+	}
+	if cfg.SOPSEdit != nil {
+		resolved, err := cfg.SOPSEdit.Nebartva.resolve()
+		if err != nil {
+			return Config{}, fmt.Errorf("configuration errors: sopsEdit.nebartva: %w", err)
+		}
+		cfg.SOPSEdit.Nebartva.Resolved = resolved
 	}
 
 	return cfg, nil
@@ -234,6 +263,33 @@ func (cfg Config) Validate() error {
 	return nil
 }
 
+// resolve reads the token environment variables and loads the resource
+// configuration, failing on anything missing or malformed.
+func (n NebartvaConfig) resolve() (*nebartvaresource.Config, error) {
+	raw := map[string]any{
+		"authority_url": strings.TrimSpace(n.AuthorityURL),
+		"service_id":    strings.TrimSpace(n.ServiceID),
+	}
+	for key, env := range map[string]string{"service_token": n.ServiceTokenEnv, "validation_token": n.ValidationTokenEnv} {
+		env = strings.TrimSpace(env)
+		if !envNamePattern.MatchString(env) {
+			return nil, fmt.Errorf("%sEnv must name an environment variable", map[string]string{"service_token": "serviceToken", "validation_token": "validationToken"}[key])
+		}
+		value := strings.TrimSpace(os.Getenv(env))
+		if value == "" {
+			return nil, fmt.Errorf("environment variable %s is required", env)
+		}
+		raw[key] = value
+	}
+	if timeout := strings.TrimSpace(n.Timeout); timeout != "" {
+		raw["timeout"] = timeout
+	}
+	if caFile := strings.TrimSpace(n.CAFile); caFile != "" {
+		raw["ca_file"] = caFile
+	}
+	return nebartvaresource.LoadConfig(raw)
+}
+
 func validateCredentialName(name string) error {
 	if name == "" || len(name) > maxRepoNameLength || !repoNamePattern.MatchString(name) || name == "." || name == ".." {
 		return fmt.Errorf("credential name %q must match %s and cannot be . or ..", name, repoNamePattern.String())
@@ -262,6 +318,12 @@ func validateCredentialPath(scope string) error {
 	if scope != canonical {
 		return fmt.Errorf("path must be canonical; use %q", canonical)
 	}
+	// Scopes name /<repository>/<path>. Requests to /configs/<repository>/...
+	// are matched after the prefix is removed, so a /configs scope could never
+	// match anything; refuse it instead of silently authorizing nothing.
+	if first, rest, _ := strings.Cut(strings.TrimPrefix(canonical, "/"), "/"); strings.EqualFold(first, "configs") {
+		return fmt.Errorf("path must name /<repository>/<path> without the /configs prefix (use %q); it authorizes both URL forms", "/"+rest)
+	}
 	return nil
 }
 
@@ -278,8 +340,16 @@ func validateRepoName(name string) error {
 	if !repoNamePattern.MatchString(name) || name == "." || name == ".." {
 		return fmt.Errorf("repository name %q must match %s and cannot be . or ..: %w", name, repoNamePattern.String(), ErrRepoName)
 	}
+	if reservedRepoNames[strings.ToLower(name)] {
+		return fmt.Errorf("repository name %q is reserved for Kalip's own routes (/%s): %w", name, strings.ToLower(name), ErrRepoName)
+	}
 	return nil
 }
+
+// reservedRepoNames are first URL segments Kalip routes itself: /configs
+// (the canonical file root), /mcp, and /api. Compared case-insensitively so
+// no near-duplicate can confuse a reader of the URL.
+var reservedRepoNames = map[string]bool{"configs": true, "mcp": true, "api": true}
 
 // ValidateGitURL parses a Git remote URL and enforces an allowlist of safe
 // transports. It accepts:
