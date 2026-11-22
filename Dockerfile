@@ -11,6 +11,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 # Every dependency is a public module, fetched through the Go module proxy and
 # checked against go.sum and the public checksum database.
+ARG GOPROXY=https://proxy.golang.org,direct
 RUN GOFLAGS=-mod=readonly go mod download && go mod verify
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
@@ -18,7 +19,14 @@ COPY skills/ ./skills/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o /out/kalip ./cmd/kalip
 
 FROM alpine:latest
-RUN apk add --no-cache ca-certificates git openssh-client sops age nss_wrapper \
+# APK_MIRROR optionally points apk at a package mirror during the build. The
+# original repositories file is restored in the same RUN, so the image never
+# ships the mirror address.
+ARG APK_MIRROR=
+RUN cp /etc/apk/repositories /tmp/apk-repositories \
+    && if [ -n "$APK_MIRROR" ]; then sed -i "s#https\?://dl-cdn.alpinelinux.org/alpine#${APK_MIRROR%/}#" /etc/apk/repositories; fi \
+    && apk add --no-cache ca-certificates git openssh-client sops age nss_wrapper \
+    && mv /tmp/apk-repositories /etc/apk/repositories \
     && addgroup -S -g 10001 kalip \
     && adduser -S -D -H -u 10001 -G kalip kalip \
     && mkdir -p /etc/kalip /var/lib/kalip/repos \
