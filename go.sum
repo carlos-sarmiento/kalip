@@ -1,5 +1,5 @@
-github.com/carlos-sarmiento/nebartva/go/nebartvaresource v1.3.0 h1:nKXuUU1Djwy7L+s8ECEU8zvfKe/rN4x9EGp3IaGCYrE=
-github.com/carlos-sarmiento/nebartva/go/nebartvaresource v1.3.0/go.mod h1:x9JFXu+LgELPqYRk4aT41r8Z6T8RzYEYsUEZxhJVfcE=
+github.com/carlos-sarmiento/nebartva/go/nebartvaresource v1.4.0 h1:MooG1SMl6LzrmB3QgZPcbeEbMCKBPER6yolbtzbu+pQ=
+github.com/carlos-sarmiento/nebartva/go/nebartvaresource v1.4.0/go.mod h1:x9JFXu+LgELPqYRk4aT41r8Z6T8RzYEYsUEZxhJVfcE=
 github.com/google/go-cmp v0.5.9 h1:O2Tfq5qg4qc4AmwVlvv0oLiVAGB7enBSJ2x2DqQFi38=
 github.com/google/go-cmp v0.5.9/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
 github.com/google/go-jsonnet v0.21.0 h1:43Bk3K4zMRP/aAZm9Po2uSEjY6ALCkYUVIcz9HLGMvA=
