@@ -1,6 +1,6 @@
 module github.com/carlos-sarmiento/kalip
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/carlos-sarmiento/nebartva/go/nebartvaresource v1.4.0

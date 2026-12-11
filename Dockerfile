@@ -2,7 +2,7 @@
 
 # Base images use floating "latest" tags (not version- or digest-pinned) so
 # builds pick up upstream patches automatically; the trade-off
-# (non-reproducible builds) is accepted. go.mod requires go >= 1.27.4, which
+# (non-reproducible builds) is accepted. go.mod requires go >= 1.27.5, which
 # any current golang:alpine satisfies.
 
 FROM golang:alpine AS build
