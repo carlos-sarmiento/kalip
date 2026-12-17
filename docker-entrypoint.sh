@@ -33,8 +33,14 @@ if [ -n "${GIT_SSH_PRIVATE_KEY:-}" ]; then
 	printf '%s\n' "$GIT_SSH_PRIVATE_KEY" > "$KALIP_SSH_PRIVATE_KEY_FILE"
 	chmod 600 "$KALIP_SSH_PRIVATE_KEY_FILE"
 	unset GIT_SSH_PRIVATE_KEY
+fi
+
+# A key from GIT_SSH_PRIVATE_KEY (written above) or a mounted key file.
+if [ -r "$KALIP_SSH_PRIVATE_KEY_FILE" ]; then
 	export KALIP_SSH_PRIVATE_KEY_FILE
 	export KALIP_SSH_KNOWN_HOSTS_FILE
+	known_hosts_dir=$(dirname "$KALIP_SSH_KNOWN_HOSTS_FILE")
+	mkdir -p "$known_hosts_dir"
 
 	if [ -z "${GIT_SSH_COMMAND:-}" ]; then
 		# GIT_SSH_COMMAND is re-parsed by git using a shell-like tokenizer.

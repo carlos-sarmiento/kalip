@@ -65,7 +65,10 @@ allowedNetworks: !kalip/append-array
 write it byte-for-byte. Prefer the HTTP route when you can write a response
 straight to disk: copying a large file through a model is error-prone.
 
-**HTTP** (`POST /api/sops-edit/<repository>/<path>`), body = the patch:
+**HTTP** (`POST /api/sops-edit/<repository>/<path>`), body = the patch. The
+request must carry a Nebartva request attestation; this example uses the
+`nebartva-http` client from [Nebartva](https://github.com/carlos-sarmiento/nebartva)
+and a Kalip instance at `kalip.example.com`:
 
 ```sh
 F=svc/config.secrets.sops.yaml

@@ -15,6 +15,58 @@ dispatches the file to a renderer plugin. The initial renderer set supports:
 HTTPS termination is intentionally out of scope. Kalip only speaks HTTP and is
 expected to sit behind a reverse proxy.
 
+## Quick start
+
+You need Docker, or Go 1.27.5 or newer plus `git` and `sops`.
+
+1. Build the images:
+
+   ```sh
+   git clone https://github.com/carlos-sarmiento/kalip.git
+   cd kalip
+   docker build -t kalip .
+   docker build -f Dockerfile.init -t kalip-init .
+   ```
+
+   Published images are `ghcr.io/carlos-sarmiento/kalip:latest` and
+   `ghcr.io/carlos-sarmiento/kalip-init:latest`. Without Docker, build the
+   binaries with `go build ./cmd/kalip ./cmd/kalip-init`.
+
+2. Copy [`config.example.yaml`](config.example.yaml) to `config.yaml` and
+   set `repositories.agents.url` to a Git repository Kalip can read. The
+   example defines two path-scoped credentials whose token values come from
+   `KALIP_DEMO_APP_TOKEN` and `KALIP_EXAMPLE_MCP_TOKEN`.
+
+3. Run it with an SSH key that can read the repository:
+
+   ```sh
+   docker run --rm -p 8080:8080 \
+     -v "$PWD/config.yaml:/etc/kalip/config.yaml:ro" \
+     -v "$HOME/.ssh/kalip_deploy_key:/run/secrets/ssh_key:ro" \
+     -e KALIP_SSH_PRIVATE_KEY_FILE=/run/secrets/ssh_key \
+     -e KALIP_DEMO_APP_TOKEN=demo-token \
+     -e KALIP_EXAMPLE_MCP_TOKEN=mcp-token \
+     kalip
+   ```
+
+   A public HTTPS repository needs no key. Add `-e SOPS_AGE_KEY=...` when the
+   repository holds SOPS-encrypted files.
+
+4. Fetch a rendered file. The URL is `/configs/<repository>/<path in repo>`.
+   With the example configuration, `demo-token` may read everything under
+   `demo-app/` in the `agents` repository, so a file committed there as
+   `demo-app/config.yaml` is served at:
+
+   ```sh
+   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/-/healthz
+   TOKEN=demo-token
+   curl -fsS -H "Authorization: Bearer $TOKEN" \
+     http://127.0.0.1:8080/configs/agents/demo-app/config.yaml
+   ```
+
+Kalip only speaks plain HTTP. Put it behind a reverse proxy that terminates
+TLS before exposing it to other hosts.
+
 ## Request flow
 
 ```text
@@ -327,7 +379,7 @@ that runtime identity when the application uses another UID/GID. The application
 container must mount the resulting configuration volume and must not start when
 the init container fails.
 
-### One-pass integration checklist for project agents
+### One-pass integration checklist
 
 Use this sequence when replacing application-specific Kalip download code:
 
@@ -928,7 +980,7 @@ Render using SOPS credentials already present in the environment:
 
 ```sh
 kalip render \
-  --repo-root ~/src/service-configs \
+  --repo-root ./service-configs \
   demo-app/config.jsonnet
 ```
 
@@ -937,7 +989,7 @@ To inject an age identity through standard input, pass `-` to
 
 ```sh
 secret-command | kalip render \
-  --repo-root ~/src/service-configs \
+  --repo-root ./service-configs \
   --sops-age-key-file - \
   demo-app/config.jsonnet
 ```
@@ -947,7 +999,7 @@ relative key path is resolved against `--repo-root` and cannot escape it:
 
 ```sh
 kalip render \
-  --repo-root ~/src/service-configs \
+  --repo-root ./service-configs \
   --sops-age-key-file .local/sops-age-key.txt \
   demo-app/config.jsonnet
 ```
@@ -1006,9 +1058,23 @@ Kalip path, and nearby paths are ordinary file paths that need a token.
 ## Development
 
 ```sh
+go vet ./...
 go test ./...
 go run ./cmd/kalip -config config.example.yaml
 ```
+
+Some tests drive the real `git`, `sops`, and `age` binaries and are skipped
+when those are not installed. CI runs `go vet`, `go test`, and `govulncheck`,
+and builds both images, on every pull request.
+
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Kalip is free software under the
+[GNU Affero General Public License v3.0](LICENSE).
 
 ## Plugin shape
 

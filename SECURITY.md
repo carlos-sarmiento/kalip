@@ -1,0 +1,19 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report security problems privately through GitHub's private
+vulnerability reporting:
+
+<https://github.com/carlos-sarmiento/kalip/security/advisories/new>
+
+Do not open a public issue for a vulnerability. Include the affected version
+or commit, a description of the problem, and steps to reproduce it if you have
+them. You will get an acknowledgement, and a fix will be published as a new
+release.
+
+## Supported versions
+
+Only the latest commit on `main` and the most recent images
+(`ghcr.io/carlos-sarmiento/kalip:latest` and
+`ghcr.io/carlos-sarmiento/kalip-init:latest`) receive security fixes.

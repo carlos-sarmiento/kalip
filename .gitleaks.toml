@@ -1,0 +1,13 @@
+title = "kalip gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# Reviewed synthetic test fixtures: fake user:password URLs on example hosts
+# that test credential redaction. Nothing else is allowed.
+[allowlist]
+description = "Reviewed synthetic test fixtures"
+paths = [
+  '''(^|/)internal/kalipinit/config_test\.go$''',
+  '''(^|/)internal/repo/git_test\.go$''',
+]

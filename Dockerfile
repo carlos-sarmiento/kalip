@@ -57,9 +57,9 @@ RUN chmod 0755 /usr/local/bin/kalip /usr/local/bin/kalip-entrypoint
 USER 10001:10001
 EXPOSE 8080
 # Health check using busybox wget (available on alpine).
-# Assumes the default listen address 127.0.0.1:8080. If the port is changed
-# via config (listenAddr), update this HEALTHCHECK or use a named volume
-# sidecar approach. The /-/healthz endpoint requires no authentication.
+# Assumes the default listen address :8080. If you change the port with
+# the `addr` config key, override this HEALTHCHECK to match. The
+# /-/healthz endpoint requires no authentication.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -q --spider http://127.0.0.1:8080/-/healthz || exit 1
 ENTRYPOINT ["/usr/local/bin/kalip-entrypoint"]
